@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>重组体系批量计算器</title><link rel="stylesheet" href="styles.css?v=0.10.3"><link rel="stylesheet" href="integration.css?v=0.10.3"></head>
+<body>
+<div class="app-shell">
+
+<main>
+<section class="intro"><div><h1>重组体系计算</h1><p>选择质粒，填写浓度，按组查看加入体积。</p></div><button class="button primary" id="import">＋ 添加质粒</button><button class="button primary" id="export" disabled>导出配方</button><button class="text-button" id="help" type="button">使用说明</button></section>
+<div class="batch-overview" aria-label="批次概况"><span>共 <strong id="group-count">0</strong> 组</span><span>已完成 <strong id="complete-count">0</strong> 组</span><span>待填浓度 <strong id="pending-count">0</strong> 项</span><span id="status" role="status">添加质粒后开始计算</span></div>
+<section class="glass products-panel" aria-label="重组配方">
+<div class="panel-heading"><div class="group-filter"><label for="group-filter">查看</label><select id="group-filter"><option value="all">全部质粒</option></select></div><div class="panel-buttons"><button class="button" id="edit" disabled>批量填写浓度</button><button class="button" id="pairing" disabled>配对 / 版本</button></div></div>
+<div id="empty" class="empty-state"><h2>添加本次要重组的质粒</h2><p>可从仓库批量选择，每个 .dna 文件独立计算一组。<br>识别到多个版本时，再选择需要的产物。</p><button class="button" id="empty-import">从仓库选择</button></div>
+<div id="table-wrap" hidden><div id="products-body"></div></div>
+<div class="panel-foot"><label class="show-excluded"><input type="checkbox" id="show-excluded">显示未选用的候选产物</label><div class="tools"><button class="text-button" id="warnings">提示与文件管理 <span id="warning-count">0</span></button><button class="text-button" id="clear">清空批次</button></div></div>
+</section>
+<footer class="footer"><p>当前批次退出后会清空，请及时导出配方（CSV，可用 Excel 打开）。</p><details><summary>计算依据</summary><p>最长片段为载体，其余为插入片段。载体质量 = 长度 × 0.01 ng；插入质量 = 长度 × 0.03 ng；体积 = 质量 ÷ 浓度。</p><p>仅汇总已选用产物。不另加水或其他缓冲液时，2× 重组酶体积等于 DNA 体积合计。</p></details></footer>
+</main></div>
+<dialog id="concentration-dialog" class="glass modal concentration-modal" aria-labelledby="concentration-title"><form id="concentration-form"><div class="modal-heading"><div><h2 id="concentration-title">填写 PCR 产物浓度</h2><p>输入实测浓度，单位 ng/μL。按 Tab 切换下一项。</p></div><button type="button" class="icon-button close-dialog" aria-label="关闭浓度窗口">×</button></div><div class="batch-fill"><label for="batch-value">统一浓度</label><input type="number" id="batch-value" step="any" min="0" placeholder="ng/μL"><button type="button" class="button compact" id="apply-all">应用至全部</button><span>仅用于所有产物浓度相同的情况</span></div><div id="concentration-fields" class="concentration-fields"></div><p id="concentration-error" class="form-error" role="alert"></p><div class="modal-footer"><button type="button" class="button close-dialog">稍后填写</button><button type="submit" class="button primary">保存并计算 <span aria-hidden="true">→</span></button></div></form></dialog>
+<dialog id="info-dialog" class="glass modal info-modal" aria-labelledby="info-title"><div class="modal-heading"><h2 id="info-title">使用说明</h2><button class="icon-button close-dialog" aria-label="关闭详情">×</button></div><div id="info-content" class="info-content"></div><div class="modal-footer"><button class="button close-dialog">知道了</button></div></dialog>
+<dialog id="pairing-dialog" class="glass modal pairing-modal" aria-labelledby="pairing-title">
+  <form id="pairing-form">
+    <div class="modal-heading"><div><h2 id="pairing-title">选择本次使用的产物</h2><p>勾选需要的版本组合，可多选。跨文件引物会标明来源。</p></div><button type="button" class="icon-button close-dialog" aria-label="关闭配对窗口">×</button></div>
+    <div class="pairing-toolbar"><label for="pairing-group">当前文件</label><select id="pairing-group"></select><button type="button" class="button compact" id="reset-pairings">恢复自动配对</button></div>
+    <p id="pairing-status" class="pairing-status" role="status"></p>
+    <div class="pairing-body">
+      <div id="pairing-rows" class="pairing-rows"></div>
+      <div class="pairing-actions"><button type="button" class="button compact" id="add-pair">＋ 添加手动配对</button><button type="button" class="text-button" id="select-pairs">全选产物</button><button type="button" class="text-button" id="deselect-pairs">取消选用全部</button></div>
+      <details class="primer-inventory" id="primer-inventory"><summary id="primer-inventory-label">未配对引物与忽略设置</summary><p>同一条引物可参与多对。不参与计算的测序等引物可标记为忽略。</p><button type="button" class="text-button" id="ignore-unpaired">忽略全部待配对引物</button><div id="primer-list"></div></details>
+    </div>
+    <p id="pairing-error" class="form-error" role="alert"></p>
+    <div class="modal-footer"><button type="button" class="button close-dialog">关闭</button><button type="submit" class="button" id="save-pairings">保存选择</button><button type="button" class="button primary" id="pairing-next">保存并填浓度</button></div>
+  </form>
+</dialog>
+<dialog id="confirm-dialog" class="glass modal confirm-modal" aria-labelledby="confirm-title"><h2 id="confirm-title">清空当前批次？</h2><p>已填写的浓度会一并清空，已导出的文件不受影响。</p><div class="modal-footer"><button class="button close-dialog">保留批次</button><button class="button primary" id="confirm-clear">清空批次</button></div></dialog>
+<div id="toast" class="toast glass" role="status" aria-live="polite" hidden></div>
+<script src="app.js?v=0.10.3"></script></body></html>

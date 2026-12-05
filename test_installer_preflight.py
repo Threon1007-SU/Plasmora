@@ -20,7 +20,7 @@ def find_compiler():
         return found
     for env, subfolder in (("LOCALAPPDATA", "Programs"), ("PROGRAMFILES", ""), ("PROGRAMFILES(X86)", "")):
         root = Path(os.environ.get(env, ".")) / subfolder
-        for version in ("Inno Setup 7", "Inno Setup 6"):
+        for version in ("Inno Setup 6", "Inno Setup 7"):
             candidate = root / version / "ISCC.exe"
             if candidate.is_file():
                 return str(candidate)

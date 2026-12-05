@@ -123,7 +123,12 @@ def version_paths(c, item_id=None):
     return {Path(row[key]) for row in rows for key in ('path', 'snapshot_path')}
 
 
-def _restore_public(version):
+def _file_stamp(path):
+    stat = path.stat()
+    return stat.st_size, stat.st_mtime_ns
+
+
+def _restore_public(version, edited_stamp=None):
     path = Path(version['path'])
     saved = Path(version['snapshot_path'])
     fd, temporary = tempfile.mkstemp(prefix='.plasmora-history-', suffix='.tmp', dir=path.parent)
@@ -133,19 +138,21 @@ def _restore_public(version):
             digest, size = server._copy_with_hash(source, output)
         if (digest, size) != (version['sha256'], version['file_size']):
             raise ValueError('历史副本校验失败，已停止恢复原文件')
+        if edited_stamp is not None and _file_stamp(path) != edited_stamp:
+            return  # A later external save still needs to be captured.
+        restored_mtime = Path(temporary).stat().st_mtime_ns
         os.replace(temporary, path)
         with server.db() as c:
-            c.execute('UPDATE plasmid_versions SET file_mtime_ns=? WHERE id=?', (path.stat().st_mtime_ns, version['id']))
+            c.execute('UPDATE plasmid_versions SET file_mtime_ns=? WHERE id=?', (restored_mtime, version['id']))
     finally:
         Path(temporary).unlink(missing_ok=True)
 
 
 def accept_change(item_id, source, parsed, source_version=None, force_copy=False):
-    """Commit the new content before restoring any edited protected public file.
-
-    Snapshots never change in place. A crash before the SQLite commit leaves the
-    old snapshot valid; a crash afterwards can safely retry the public-file repair.
-    """
+    """Commit the version and library index together before repairing the source."""
+    source = Path(source)
+    digest, size = parsed['sha256'], parsed['file_size']
+    edited_stamp = (size, parsed['file_mtime_ns'])
     with server.LOCK:
         with server.db() as c:
             library = c.execute('SELECT * FROM library_plasmids WHERE id=?', (item_id,)).fetchone()
@@ -153,54 +160,81 @@ def accept_change(item_id, source, parsed, source_version=None, force_copy=False
                 raise FileNotFoundError('质粒已不存在')
             head = c.execute('SELECT * FROM plasmid_versions WHERE plasmid_id=? AND path=?', (item_id, library['storage_path'])).fetchone()
             if not head:
-                return Path(source)
+                return None
             if source_version is None and not force_copy:
                 source_version = head
-            protected = force_copy or source_version['original'] or source_version['path'] != head['path'] or (enabled(c) and source_version['day'] != today())
-            if not force_copy and parsed['sha256'] == source_version['sha256']:
-                return Path(source)
-            target_version = head if not protected else c.execute(
-                'SELECT * FROM plasmid_versions WHERE plasmid_id=? AND day=? AND original=0 ORDER BY id DESC LIMIT 1', (item_id, today())).fetchone()
-            # Never overwrite a protected source while making the current-day copy.
-            if target_version and source_version and target_version['id'] == source_version['id'] and protected:
+            stamp = now()
+            day = stamp[:10]
+            protected = force_copy or source_version['original'] or source_version['path'] != head['path'] or (enabled(c) and source_version['day'] != day)
+            if not force_copy and digest == source_version['sha256']:
+                return None
+            server.check_plasmid_content_conflict(c, item_id, library['file_name'], digest)
+            # A restored revision may have today's date while remaining historical.
+            today_head = head['day'] == day and not head['original']
+            target_version = head if not protected or today_head else None
+            if protected and source_version and source_version['id'] == head['id']:
                 target_version = None
+        restore_source = protected and source_version is not None and source == Path(source_version['path'])
+        if restore_source and target_version and digest == head['sha256']:
+            _restore_public(source_version, edited_stamp)
+            return Path(head['path'])
         created, old_snapshot = [], None
-        stamp = now()
+        staged = rollback = None
+        published = False
         try:
-            new_snapshot = snapshot(source, parsed['sha256'], parsed['file_size'])
+            new_snapshot = snapshot(source, digest, size)
             created.append(new_snapshot)
             if target_version:
                 target = Path(target_version['path'])
-                if Path(source) != target:
-                    staged = copy_checked(new_snapshot, target.with_name(f'.plasmora-{uuid4().hex}.tmp'), parsed['sha256'], parsed['file_size'])
-                    os.replace(staged, target)
+                mtime_ns = edited_stamp[1]
+                if source != target:
+                    target_stamp = _file_stamp(target)
+                    rollback = copy_checked(target, target.with_name(f'.plasmora-{uuid4().hex}.tmp'),
+                                            target_version['sha256'], target_version['file_size'])
+                    staged = copy_checked(new_snapshot, target.with_name(f'.plasmora-{uuid4().hex}.tmp'), digest, size)
+                    mtime_ns = staged.stat().st_mtime_ns
                 old_snapshot = Path(target_version['snapshot_path'])
                 name = target_version['name']
             else:
-                name = f"{Path(library['file_name']).stem[:120]} ({today()}).dna"
+                name = f"{Path(library['file_name']).stem[:120]} ({day}).dna"
                 target = server.STORAGE_ROOT / server.safe_storage_name(name, server.STORAGE_ROOT)
-                copy_checked(new_snapshot, target, parsed['sha256'], parsed['file_size'])
+                copy_checked(new_snapshot, target, digest, size)
                 created.append(target)
+                mtime_ns = target.stat().st_mtime_ns
             with server.db() as c:
                 if target_version:
                     c.execute('UPDATE plasmid_versions SET modified_at=?,snapshot_path=?,sha256=?,file_size=?,file_mtime_ns=? WHERE id=?',
-                              (stamp, str(new_snapshot), parsed['sha256'], parsed['file_size'], target.stat().st_mtime_ns, target_version['id']))
+                              (stamp, str(new_snapshot), digest, size, mtime_ns, target_version['id']))
                 else:
                     c.execute('''INSERT INTO plasmid_versions(plasmid_id,name,day,created_at,modified_at,path,snapshot_path,sha256,file_size,file_mtime_ns)
                                  VALUES(?,?,?,?,?,?,?,?,?,?)''',
-                              (item_id, name, today(), stamp, stamp, str(target), str(new_snapshot), parsed['sha256'], parsed['file_size'], target.stat().st_mtime_ns))
+                              (item_id, name, day, stamp, stamp, str(target), str(new_snapshot), digest, size, mtime_ns))
                 c.execute('UPDATE library_plasmids SET storage_path=?,stored_name=? WHERE id=?', (str(target), target.name, item_id))
+                server.index_plasmid_content(c, item_id, parsed, mtime_ns)
+                if staged:
+                    if _file_stamp(target) != target_stamp:
+                        raise ValueError('当天副本仍在写入，请稍后重试')
+                    os.replace(staged, target)
+                    published = True
         except Exception:
+            if published:
+                # Keep the rollback file if the filesystem refuses the repair.
+                repair, rollback = rollback, None
+                os.replace(repair, target)
             for path in created:
                 path.unlink(missing_ok=True)
             raise
+        finally:
+            for path in (staged, rollback):
+                if path:
+                    path.unlink(missing_ok=True)
         if old_snapshot:
             try:
                 old_snapshot.unlink(missing_ok=True)
             except OSError:
                 server.LOGGER.warning('旧快照暂时无法清理：%s', old_snapshot.name)
-        if protected and source_version and Path(source) == Path(source_version['path']):
-            _restore_public(source_version)
+        if restore_source:
+            _restore_public(source_version, edited_stamp)
         return target
 
 
@@ -216,9 +250,7 @@ def prepare_edit(item_id):
         if head['day'] == today() and not head['original']:
             return Path(head['path'])
         parsed = server.parse_dna(Path(head['path']))
-        path = accept_change(item_id, Path(head['path']), parsed, force_copy=True)
-        server.sync_plasmid(item_id, manage_versions=False)
-        return path
+        return accept_change(item_id, Path(head['path']), parsed, force_copy=True)
 
 
 def sync_path(path):
@@ -270,7 +302,6 @@ def _sync_path(path):
             c.execute('UPDATE plasmid_versions SET file_mtime_ns=? WHERE id=?', (stat.st_mtime_ns, version['id']))
         return False
     accept_change(version['plasmid_id'], path, parsed, version)
-    server.sync_plasmid(version['plasmid_id'], manage_versions=False)
     return True
 
 
@@ -347,11 +378,10 @@ def delete_version(item_id, version_id):
                         raise ValueError('保留版本与仓库中的同名质粒内容相同，请先重命名其中一份')
                     # Restore a usable public file before selecting it as head.
                     _restore_public(replacement)
-                    c.execute('UPDATE library_plasmids SET storage_path=?,stored_name=?,sha256=?,file_size=?,file_mtime_ns=? WHERE id=?',
-                              (replacement['path'], Path(replacement['path']).name, parsed['sha256'], parsed['file_size'], Path(replacement['path']).stat().st_mtime_ns, item_id))
-                    c.execute('DELETE FROM plasmid_tags WHERE plasmid_id=?', (item_id,))
-                    c.executemany('INSERT OR IGNORE INTO plasmid_tags(plasmid_id,tag,tag_kind) VALUES(?,?,?)', [(item_id, tag['tag'], tag['kind']) for tag in parsed['tags']])
-                    server.save_primer_index(c, item_id, parsed)
+                    replacement_path = Path(replacement['path'])
+                    c.execute('UPDATE library_plasmids SET storage_path=?,stored_name=? WHERE id=?',
+                              (str(replacement_path), replacement_path.name, item_id))
+                    server.index_plasmid_content(c, item_id, parsed, replacement_path.stat().st_mtime_ns)
                 copy_checked(row['snapshot_path'], archived, row['sha256'], row['file_size'])
                 if not library['version_family_key']:
                     key = uuid4().hex
@@ -422,8 +452,10 @@ def preview(item_id, version_id):
         parsed = server.parse_dna(Path(row['snapshot_path']))
         if parsed['sha256'] != row['sha256']:
             raise ValueError('副本校验失败')
+        alignments = server.preview_alignments(c, item_id, parsed)
     return {'id': item_id, 'versionId': version_id, 'name': row['name'], 'length': len(parsed['sequence']),
             'circular': parsed['circular'], 'features': parsed['features'], 'primers': parsed['primers'],
+            'alignments': alignments, 'alignmentFileDate': parsed['alignmentFileDate'],
             'sha256': row['sha256'], 'versionTime': row['modified_at']}
 
 

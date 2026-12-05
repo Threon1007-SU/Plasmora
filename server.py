@@ -13,6 +13,7 @@ import tempfile
 import threading
 import xml.etree.ElementTree as ET
 import zipfile
+from collections import Counter
 from contextlib import closing, contextmanager
 from datetime import datetime
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
@@ -21,12 +22,14 @@ from pathlib import Path
 from urllib.parse import quote, unquote, urlparse
 from uuid import uuid4
 
+from recombination import LibraryCalculator, dispatch as recombination_dispatch
+
 SOURCE_ROOT = Path(__file__).resolve().parent
 RESOURCE_ROOT = Path(getattr(sys, "_MEIPASS", SOURCE_ROOT))
 LOCAL_DATA = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local")) / "PlasmidLibrary"
 DB_PATH = LOCAL_DATA / "library.sqlite3"
 LOG_PATH = LOCAL_DATA / "logs" / "Plasmora.log"
-APP_VERSION = "0.9.3"
+APP_VERSION = "0.10.4"
 PROJECT_URL = "https://github.com/Threon1007-SU/Plasmora"
 SETTINGS_DIR = Path(os.environ.get("APPDATA", Path.home() / "AppData" / "Roaming")) / "PlasmidLibrary"
 SETTINGS_PATH = SETTINGS_DIR / "settings.json"
@@ -206,15 +209,15 @@ def restore_trash(entry_id):
                     raise ValueError("回收站文件校验失败")
                 old_id = metadata["id"]
                 reuse_id = not c.execute("SELECT 1 FROM library_plasmids WHERE id=?", (old_id,)).fetchone()
-                columns = "file_name,stored_name,storage_path,sha256,file_size,imported_at,note,favorite,last_viewed_at,file_mtime_ns"
+                columns = "file_name,stored_name,storage_path,sha256,file_size,imported_at,note,favorite,last_viewed_at,file_mtime_ns,alignment_first_seen"
                 values = (name, stored_name, str(target), digest, size, metadata["imported_at"],
                           metadata.get("note", ""), metadata.get("favorite", 0),
-                          metadata.get("last_viewed_at"), target.stat().st_mtime_ns)
+                          metadata.get("last_viewed_at"), target.stat().st_mtime_ns, metadata.get("alignment_first_seen"))
                 if reuse_id:
-                    item_id = c.execute(f"INSERT INTO library_plasmids(id,{columns}) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                    item_id = c.execute(f"INSERT INTO library_plasmids(id,{columns}) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
                                         (old_id, *values)).lastrowid
                 else:
-                    item_id = c.execute(f"INSERT INTO library_plasmids({columns}) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                    item_id = c.execute(f"INSERT INTO library_plasmids({columns}) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
                                         values).lastrowid
                 family_key = metadata.get('version_family_key')
                 if not family_key or c.execute('SELECT 1 FROM library_plasmids WHERE version_family_key=? AND id<>?', (family_key, item_id)).fetchone():
@@ -222,7 +225,9 @@ def restore_trash(entry_id):
                 c.execute('UPDATE library_plasmids SET version_family_key=? WHERE id=?', (family_key, item_id))
                 c.executemany("INSERT INTO plasmid_tags(plasmid_id,tag,tag_kind) VALUES(?,?,?)",
                               [(item_id, tag["tag"], tag["tag_kind"]) for tag in metadata["tags"]])
-                save_primer_index(c, item_id, parse_dna(target))
+                parsed = parse_dna(target)
+                save_primer_index(c, item_id, parsed)
+                record_alignment_first_seen(c, item_id, parsed)
                 import versions
                 versions.restore_history(c, item_id, metadata.get('versions', []), target, history_created)
                 if not metadata.get('versions'):
@@ -269,6 +274,8 @@ def parse_dna(path: Path):
     pos = 0
     feature_xml = None
     primer_xml = None
+    alignment_xml = None
+    notes_xml = None
     sequence = ""
     circular = False
     if len(raw) < 19 or raw[5:13] != b"SnapGene":
@@ -287,6 +294,10 @@ def parse_dna(path: Path):
             feature_xml = data
         elif tag == 0x05:
             primer_xml = data
+        elif tag == 0x11:
+            alignment_xml = data
+        elif tag == 0x06:
+            notes_xml = data
         pos = end
     if not sequence:
         raise ValueError("文件中没有 DNA 序列")
@@ -319,8 +330,41 @@ def parse_dna(path: Path):
     digest = hashlib.sha256(raw).hexdigest()
     tags = extract_tags(features)
     primers = parse_primers(primer_xml, len(sequence)) if primer_xml else []
+    alignments = parse_alignments(alignment_xml) if alignment_xml else []
     return {"sequence": sequence, "circular": circular, "features": features, "primers": primers,
+            "alignments": alignments, "alignmentFileDate": snapgene_modified_date(notes_xml) if alignments and notes_xml else None,
             "sha256": digest, "tags": tags, "file_size": len(raw), "file_mtime_ns": after.st_mtime_ns}
+
+
+def parse_alignments(xml):
+    """Read the metadata of sequences stored in the SnapGene 0x11 packet."""
+    try:
+        root = ET.fromstring(xml)
+    except (ET.ParseError, LookupError, ValueError):
+        return []
+    if root.tag != "AlignableSequences":
+        return []
+    alignments = []
+    occurrences = Counter()
+    for node in root.findall("Sequence"):
+        name = node.get("name", "").strip()
+        identity = (node.get("ID", ""), name)
+        occurrences[identity] += 1
+        alignments.append({
+            "name": name,
+            "alignedAt": (node.get("alignedAt") or node.get("alignmentTime") or "").strip() or None,
+            "key": json.dumps((*identity, occurrences[identity]), ensure_ascii=False),
+        })
+    return alignments
+
+
+def snapgene_modified_date(xml):
+    try:
+        root = ET.fromstring(xml)
+        value = root.findtext("LastModified", "").strip()
+        return datetime.strptime(value, "%Y.%m.%d").date().isoformat()
+    except (ET.ParseError, LookupError, ValueError):
+        return None
 
 
 def parse_primers(xml, sequence_length):
@@ -388,6 +432,67 @@ def save_primer_index(c, item_id, parsed):
     c.executemany("INSERT OR IGNORE INTO plasmid_primer_names(plasmid_id,name) VALUES(?,?)",
                   [(item_id, primer["name"]) for primer in parsed["primers"] if primer["name"]])
     c.execute("UPDATE library_plasmids SET primer_indexed=1 WHERE id=?", (item_id,))
+
+
+def init_alignment_tracking(c):
+    columns = {row[1] for row in c.execute("PRAGMA table_info(library_plasmids)")}
+    if "alignment_first_seen" not in columns:
+        c.execute("ALTER TABLE library_plasmids ADD COLUMN alignment_first_seen TEXT")
+
+
+def record_alignment_first_seen(c, item_id, parsed):
+    stored = c.execute("SELECT alignment_first_seen FROM library_plasmids WHERE id=?", (item_id,)).fetchone()[0]
+    first_seen = json.loads(stored) if stored is not None else {}
+    new_keys = {alignment["key"] for alignment in parsed["alignments"]} - first_seen.keys()
+    if stored is None or new_keys:
+        stamp = datetime.now().astimezone().isoformat(timespec="seconds")
+        first_seen.update(dict.fromkeys(new_keys, stamp))
+        c.execute("UPDATE library_plasmids SET alignment_first_seen=? WHERE id=?",
+                  (json.dumps(first_seen, ensure_ascii=False), item_id))
+
+
+def preview_alignments(c, item_id, parsed):
+    if not parsed["alignments"]:
+        return []
+    stored = c.execute("SELECT alignment_first_seen FROM library_plasmids WHERE id=?", (item_id,)).fetchone()[0]
+    first_seen = json.loads(stored) if stored is not None else {}
+    if merge_saved_alignment_times(c, item_id, parsed, first_seen):
+        c.execute("UPDATE library_plasmids SET alignment_first_seen=? WHERE id=?",
+                  (json.dumps(first_seen, ensure_ascii=False), item_id))
+    return [{"name": alignment["name"], "alignedAt": alignment["alignedAt"],
+             "firstSeenAt": first_seen.get(alignment["key"])} for alignment in parsed["alignments"]]
+
+
+def merge_saved_alignment_times(c, item_id, parsed, first_seen):
+    """Merge the earliest saved evidence for the alignments in this preview."""
+    pending = {alignment["key"] for alignment in parsed["alignments"]}
+    observed = {key: datetime.fromisoformat(first_seen[key]).astimezone()
+                for key in pending if first_seen.get(key)}
+    revisions = c.execute("SELECT modified_at,snapshot_path,sha256 FROM plasmid_versions WHERE plasmid_id=?",
+                          (item_id,)).fetchall()
+    dated_revisions = [(datetime.fromisoformat(row["modified_at"]).astimezone(), row) for row in revisions]
+    snapshots = {parsed["sha256"]: pending.copy()}
+    updated = False
+    for timestamp, revision in sorted(dated_revisions, key=lambda entry: entry[0]):
+        pending = {key for key in pending if key not in observed or timestamp < observed[key]}
+        if not pending:
+            break
+        digest = revision["sha256"]
+        if digest not in snapshots:
+            try:
+                saved = parse_dna(Path(revision["snapshot_path"]))
+            except (OSError, ValueError, ET.ParseError):
+                continue
+            if saved["sha256"] != digest:
+                continue
+            snapshots[digest] = {alignment["key"] for alignment in saved["alignments"]}
+        found = pending & snapshots[digest]
+        for key in found:
+            first_seen[key] = revision["modified_at"]
+        if found:
+            updated = True
+            pending.difference_update(found)
+    return updated
 
 
 def extract_tags(features):
@@ -464,6 +569,7 @@ def init_db():
             c.execute("ALTER TABLE library_plasmids ADD COLUMN file_mtime_ns INTEGER NOT NULL DEFAULT 0")
         migrate_plasmid_uniqueness(c)
         init_primer_index(c)
+        init_alignment_tracking(c)
         import versions
         versions.init_schema(c)
         if c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='aliases'").fetchone():
@@ -618,7 +724,6 @@ def _replace_imported_plasmid(source, parsed, existing, group_id):
         with db() as c:
             trash_id, _ = _archive_plasmid(c, existing['id'], 'replaced')
         versions.accept_change(existing['id'], source, parsed, force_copy=True)
-        sync_plasmid(existing['id'], manage_versions=False)
         with db() as c:
             c.execute('UPDATE library_plasmids SET imported_at=? WHERE id=?', (datetime.now().isoformat(timespec='seconds'), existing['id']))
             grouped = c.execute('INSERT OR IGNORE INTO plasmid_groups(plasmid_id,group_id) VALUES(?,?)', (existing['id'], group_id)).rowcount if group_id is not None else 0
@@ -648,6 +753,7 @@ def _replace_imported_plasmid(source, parsed, existing, group_id):
             c.executemany("INSERT OR IGNORE INTO plasmid_tags(plasmid_id,tag,tag_kind) VALUES(?,?,?)",
                           [(existing["id"], tag["tag"], tag["kind"]) for tag in parsed["tags"]])
             save_primer_index(c, existing["id"], parsed)
+            record_alignment_first_seen(c, existing["id"], parsed)
             grouped = c.execute("INSERT OR IGNORE INTO plasmid_groups(plasmid_id,group_id) VALUES(?,?)",
                                 (existing["id"], group_id)).rowcount if group_id is not None else 0
         try:
@@ -717,6 +823,7 @@ def import_one(source_path, group_id=None, on_conflict="copy", existing_id=None)
                 c.executemany("INSERT OR IGNORE INTO plasmid_tags(plasmid_id,tag,tag_kind) VALUES(?,?,?)",
                               [(item_id, t["tag"], t["kind"]) for t in parsed["tags"]])
                 save_primer_index(c, item_id, parsed)
+                record_alignment_first_seen(c, item_id, parsed)
                 import versions
                 versions.register_import(c, item_id)
                 grouped = c.execute("INSERT INTO plasmid_groups(plasmid_id,group_id) VALUES(?,?)", (item_id, group_id)).rowcount if group_id is not None else 0
@@ -766,10 +873,26 @@ def get_plasmids():
         } for r in rows]
 
 
-def sync_plasmid(item_id, parsed=None, manage_versions=True):
+def check_plasmid_content_conflict(c, item_id, name, digest):
+    if c.execute("SELECT 1 FROM library_plasmids WHERE file_name=? COLLATE NOCASE AND sha256=? AND id<>?",
+                 (name, digest, item_id)).fetchone():
+        raise ValueError("修改后的文件与仓库中的同名质粒完全相同，请先重命名其中一份")
+
+
+def index_plasmid_content(c, item_id, parsed, mtime_ns):
+    c.execute("UPDATE library_plasmids SET sha256=?,file_size=?,file_mtime_ns=? WHERE id=?",
+              (parsed["sha256"], parsed["file_size"], mtime_ns, item_id))
+    c.execute("DELETE FROM plasmid_tags WHERE plasmid_id=?", (item_id,))
+    c.executemany("INSERT OR IGNORE INTO plasmid_tags(plasmid_id,tag,tag_kind) VALUES(?,?,?)",
+                  [(item_id, tag["tag"], tag["kind"]) for tag in parsed["tags"]])
+    save_primer_index(c, item_id, parsed)
+    record_alignment_first_seen(c, item_id, parsed)
+
+
+def sync_plasmid(item_id, parsed=None):
     with LOCK:
         with db() as c:
-            row = c.execute("SELECT id,file_name,storage_path,sha256,file_size,file_mtime_ns,primer_indexed FROM library_plasmids WHERE id=?",
+            row = c.execute("SELECT id,file_name,storage_path,sha256,file_size,file_mtime_ns,primer_indexed,alignment_first_seen IS NULL AS alignment_pending FROM library_plasmids WHERE id=?",
                             (item_id,)).fetchone()
         if not row:
             raise FileNotFoundError("仓库中已没有这条质粒记录")
@@ -781,43 +904,33 @@ def sync_plasmid(item_id, parsed=None, manage_versions=True):
         if parsed["file_size"] != stat.st_size or parsed.get("file_mtime_ns", stat.st_mtime_ns) != stat.st_mtime_ns:
             raise ValueError("文件仍在写入，请稍后重试")
         changed = parsed["sha256"] != row["sha256"] or parsed["file_size"] != row["file_size"]
-        if changed and manage_versions:
+        if changed:
             import versions
-            target = versions.accept_change(item_id, path, parsed)
-            if target != path:
-                path = target
-                parsed = parse_dna(path)
-                stat = path.stat()
+            if versions.accept_change(item_id, path, parsed) is not None:
+                return parsed, True
         with db() as c:
             if changed:
-                duplicate = c.execute(
-                    "SELECT 1 FROM library_plasmids WHERE file_name=? COLLATE NOCASE AND sha256=? AND id<>?",
-                    (row["file_name"], parsed["sha256"], item_id),
-                ).fetchone()
-                if duplicate:
-                    raise ValueError("修改后的文件与仓库中的同名质粒完全相同，请先重命名其中一份")
-                c.execute("UPDATE library_plasmids SET sha256=?,file_size=?,file_mtime_ns=? WHERE id=?",
-                          (parsed["sha256"], parsed["file_size"], stat.st_mtime_ns, item_id))
-                c.execute("DELETE FROM plasmid_tags WHERE plasmid_id=?", (item_id,))
-                c.executemany("INSERT OR IGNORE INTO plasmid_tags(plasmid_id,tag,tag_kind) VALUES(?,?,?)",
-                              [(item_id, tag["tag"], tag["kind"]) for tag in parsed["tags"]])
+                check_plasmid_content_conflict(c, item_id, row["file_name"], parsed["sha256"])
+                index_plasmid_content(c, item_id, parsed, stat.st_mtime_ns)
             else:
                 c.execute("UPDATE library_plasmids SET file_mtime_ns=? WHERE id=?",
                           (stat.st_mtime_ns, item_id))
-            if changed or not row["primer_indexed"]:
-                save_primer_index(c, item_id, parsed)
+                if not row["primer_indexed"]:
+                    save_primer_index(c, item_id, parsed)
+                if row["alignment_pending"]:
+                    record_alignment_first_seen(c, item_id, parsed)
         return parsed, changed or not row["primer_indexed"]
 
 
 def sync_plasmid_if_changed(item_id):
     with db() as c:
-        row = c.execute("SELECT id,storage_path,sha256,file_size,file_mtime_ns,primer_indexed FROM library_plasmids WHERE id=?",
+        row = c.execute("SELECT id,storage_path,sha256,file_size,file_mtime_ns,primer_indexed,alignment_first_seen IS NULL AS alignment_pending FROM library_plasmids WHERE id=?",
                         (item_id,)).fetchone()
     if not row:
         raise FileNotFoundError("仓库中已没有这条质粒记录")
     path = Path(row["storage_path"])
     stat = path.stat()
-    if not row["primer_indexed"]:
+    if not row["primer_indexed"] or row["alignment_pending"]:
         _, changed = sync_plasmid(item_id)
         return changed
     if stat.st_mtime_ns == row["file_mtime_ns"] and stat.st_size == row["file_size"]:
@@ -890,6 +1003,20 @@ def update_plasmid_note(item_id, note):
     return note
 
 
+def set_plasmid_groups(item_id, group_ids):
+    if not isinstance(group_ids, list) or any(type(group_id) is not int or group_id <= 0 for group_id in group_ids):
+        raise ValueError('请选择有效的分组')
+    selected = set(group_ids)
+    with LOCK, db() as c:
+        if not c.execute('SELECT 1 FROM library_plasmids WHERE id=?', (item_id,)).fetchone():
+            raise FileNotFoundError('仓库中已没有这条质粒记录')
+        if not selected.issubset(row['id'] for row in c.execute('SELECT id FROM groups')):
+            raise ValueError('选择中包含已删除的分组，请重新选择')
+        c.execute('DELETE FROM plasmid_groups WHERE plasmid_id=?', (item_id,))
+        c.executemany('INSERT INTO plasmid_groups(plasmid_id,group_id) VALUES(?,?)',
+                      [(item_id, group_id) for group_id in selected])
+
+
 def set_plasmid_favorite(item_id, favorite):
     if not isinstance(favorite, bool):
         raise ValueError("收藏状态必须为是或否")
@@ -939,17 +1066,17 @@ def delete_plasmid(item_id):
 
 
 def preview_plasmid(item_id):
-    with db() as c:
-        row = c.execute("SELECT file_name,storage_path FROM library_plasmids WHERE id=?", (item_id,)).fetchone()
-    if not row:
-        raise FileNotFoundError("仓库中已没有这条质粒记录")
-    path = Path(row["storage_path"])
-    if not path.is_file():
-        raise FileNotFoundError("导入的原件文件不存在，请检查仓库目录")
-    parsed = parse_dna(path)
-    parsed, changed = sync_plasmid(item_id, parsed)
+    with LOCK:
+        with db() as c:
+            row = c.execute("SELECT file_name FROM library_plasmids WHERE id=?", (item_id,)).fetchone()
+        if not row:
+            raise FileNotFoundError("仓库中已没有这条质粒记录")
+        parsed, changed = sync_plasmid(item_id)
+        with db() as c:
+            alignments = preview_alignments(c, item_id, parsed)
     return {"id": item_id, "name": row["file_name"], "length": len(parsed["sequence"]),
-            "circular": parsed["circular"], "features": parsed["features"], "primers": parsed["primers"], "metadataChanged": changed}
+            "circular": parsed["circular"], "features": parsed["features"], "primers": parsed["primers"],
+            "alignments": alignments, "alignmentFileDate": parsed["alignmentFileDate"], "metadataChanged": changed}
 
 
 def _copy_with_hash(source, destination=None):
@@ -963,8 +1090,15 @@ def _copy_with_hash(source, destination=None):
     return digest.hexdigest(), size
 
 
+def output_path(destination, suffix):
+    path = Path(destination).expanduser().absolute()
+    if path.suffix.lower() != suffix:
+        raise ValueError(f'请选择以 {suffix} 结尾的保存路径')
+    return path
+
+
 def _temporary_archive_path(destination):
-    destination = Path(destination).expanduser().resolve()
+    destination = Path(destination).expanduser().absolute()
     destination.parent.mkdir(parents=True, exist_ok=True)
     fd, name = tempfile.mkstemp(prefix=".plasmora-archive-", suffix=".tmp", dir=destination.parent)
     os.close(fd)
@@ -977,7 +1111,7 @@ def _snapshot_database(target):
 
 
 def backup_library(destination, progress=None, cancel=None):
-    destination = Path(destination).with_suffix(".plasmora")
+    destination = output_path(destination, '.plasmora')
     check_cancel(cancel)
     synchronized = sync_changed_plasmids(progress, cancel)
     if synchronized["errors"]:
@@ -1155,6 +1289,7 @@ def restore_backup(path, progress=None, cancel=None):
                 restored.commit()
                 migrate_plasmid_uniqueness(restored)
                 init_primer_index(restored)
+                init_alignment_tracking(restored)
                 versions.restore_backup_history(restored, work, head_map, created_paths)
                 restored.commit()
                 if restored.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
@@ -1181,7 +1316,7 @@ def restore_backup(path, progress=None, cancel=None):
 
 
 def export_one_plasmid(item_id, destination):
-    destination = Path(destination).expanduser().resolve().with_suffix(".dna")
+    destination = output_path(destination, '.dna')
     destination.parent.mkdir(parents=True, exist_ok=True)
     sync_plasmid_if_changed(item_id)
     with LOCK, db() as c:
@@ -1192,7 +1327,7 @@ def export_one_plasmid(item_id, destination):
         paths = {Path(item['storage_path']) for item in c.execute('SELECT storage_path FROM library_plasmids')}
         paths |= versions.version_paths(c)
         managed_paths = {os.path.normcase(str(path.resolve())) for path in paths}
-        if os.path.normcase(str(destination)) in managed_paths:
+        if os.path.normcase(str(destination.resolve())) in managed_paths:
             raise ValueError("不能覆盖仓库中受管理的质粒文件")
         source = Path(row["storage_path"])
         if not source.is_file():
@@ -1214,11 +1349,11 @@ def export_plasmids(item_ids, destination, progress=None, cancel=None):
     if not isinstance(item_ids, list) or not item_ids or any(type(item) is not int for item in item_ids):
         raise ValueError("请至少选择一个质粒")
     ids = sorted(set(item_ids))
+    destination = output_path(destination, '.zip')
     for index, item_id in enumerate(ids, 1):
         check_cancel(cancel)
         report_progress(progress, "export", index - 1, len(ids), "正在检查质粒原件")
         sync_plasmid_if_changed(item_id)
-    destination = Path(destination).with_suffix(".zip")
     with LOCK, db() as c:
         placeholders = ",".join("?" for _ in ids)
         rows = c.execute(f"SELECT id,file_name,storage_path,sha256,file_size,imported_at,note FROM library_plasmids WHERE id IN ({placeholders}) ORDER BY file_name COLLATE NOCASE", ids).fetchall()
@@ -1422,11 +1557,35 @@ def migrate_legacy_database():
 
 
 class Handler(SimpleHTTPRequestHandler):
+    extensions_map = {**SimpleHTTPRequestHandler.extensions_map,
+                      '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8',
+                      '.css': 'text/css; charset=utf-8', '.png': 'image/png'}
+    STATIC_ROUTES = frozenset({
+        '/', '/index.html', '/app.js', '/enhancements.js', '/history.js', '/recombination.js',
+        '/recombination/index.html', '/recombination/app.js', '/recombination/styles.css',
+        '/recombination/integration.css', '/styles.css', '/compat.css', '/themes.css', '/app-icon.png',
+    })
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, directory=str(RESOURCE_ROOT), **kwargs)
 
     def log_message(self, fmt, *args):
         pass
+
+    def parse_request(self):
+        if not super().parse_request():
+            return False
+        port = self.server.server_port
+        hosts = self.headers.get_all('Host', [])
+        host = hosts[0].lower() if hosts else f'127.0.0.1:{port}'
+        if len(hosts) > 1 or host not in (f'127.0.0.1:{port}', f'localhost:{port}'):
+            self.send_json({'error': '仅允许访问本机 Plasmora 服务'}, 403)
+            return False
+        origins = self.headers.get_all('Origin', [])
+        if self.command in ('POST', 'PATCH', 'DELETE') and origins and origins != [f'http://{host}']:
+            self.send_json({'error': '不允许从其他页面修改本机仓库'}, 403)
+            return False
+        return True
 
     def send_json(self, obj, status=200):
         payload = json.dumps(obj, ensure_ascii=False).encode("utf-8")
@@ -1435,11 +1594,28 @@ class Handler(SimpleHTTPRequestHandler):
         self.send_header("Content-Length", str(len(payload)))
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
-        self.wfile.write(payload)
+        if self.command != 'HEAD':
+            self.wfile.write(payload)
 
     def body(self):
+        if self.headers.get('Transfer-Encoding') or len(self.headers.get_all('Content-Length', [])) > 1:
+            raise ValueError('请求长度无效')
         size = int(self.headers.get("Content-Length", "0"))
-        return json.loads(self.rfile.read(size) or b"{}")
+        if not 0 <= size <= 1024 * 1024:
+            raise ValueError('请求长度无效或超过 1 MB')
+        payload = self.rfile.read(size)
+        if len(payload) != size:
+            raise ValueError('请求数据不完整')
+        data = json.loads(payload or b'{}')
+        if not isinstance(data, dict):
+            raise ValueError('请求内容必须为对象')
+        return data
+
+    def do_HEAD(self):
+        if urlparse(self.path).path in self.STATIC_ROUTES:
+            super().do_HEAD()
+        else:
+            self.send_error(404)
 
     def do_GET(self):
         route = urlparse(self.path).path
@@ -1509,15 +1685,18 @@ class Handler(SimpleHTTPRequestHandler):
                     shutil.copyfileobj(f, self.wfile)
             except Exception:
                 self.send_error(404)
-        elif route in ("/", "/index.html", "/app.js", "/enhancements.js", "/history.js", "/styles.css", "/compat.css", "/themes.css", "/app-icon.png"):
+        elif route in self.STATIC_ROUTES:
             super().do_GET()
         else:
             self.send_error(404)
 
     def do_POST(self):
         route = urlparse(self.path).path
-        data = self.body()
+        if route.startswith('/api/recombination/'):
+            self.recombination_request(route.removeprefix('/api/recombination/'))
+            return
         try:
+            data = self.body()
             if route == "/api/settings/daily_versions":
                 import versions
                 self.send_json(versions.set_enabled(data.get('enabled')))
@@ -1575,16 +1754,37 @@ class Handler(SimpleHTTPRequestHandler):
             elif re.fullmatch(r"/api/plasmids/\d+/view", route):
                 viewed_at = mark_plasmid_viewed(int(route.split("/")[3]))
                 self.send_json({"ok": True, "lastViewedAt": viewed_at})
+            elif re.fullmatch(r"/api/plasmids/\d+/groups", route):
+                set_plasmid_groups(int(route.split("/")[3]), data.get('group_ids'))
+                self.send_json({'ok': True})
             elif route == "/api/synonym-clusters":
                 with LOCK, db() as c:
                     cluster_id = save_synonym_cluster(c, data.get("terms"))
                 self.send_json({"ok": True, "id": cluster_id})
             else:
                 self.send_error(404)
+        except FileNotFoundError as exc:
+            self.send_json({'error': str(exc)}, 404)
         except sqlite3.IntegrityError:
             self.send_json({"error": "这个名称已经存在"}, 409)
         except Exception as exc:
             self.send_json({"error": str(exc)}, 400)
+
+    def recombination_request(self, action):
+        try:
+            result = recombination_dispatch(self.server.recombination, action, self.body())
+            if isinstance(result, bytes):
+                self.send_response(200)
+                self.send_header('Content-Type', 'text/csv; charset=utf-8')
+                self.send_header('Content-Disposition', "attachment; filename*=UTF-8''" + quote('Plasmora-重组体系计算结果.csv'))
+                self.send_header('Content-Length', str(len(result)))
+                self.send_header('Cache-Control', 'no-store')
+                self.end_headers()
+                self.wfile.write(result)
+            else:
+                self.send_json(result)
+        except (KeyError, TypeError, ValueError, OSError) as exc:
+            self.send_json({'error': str(exc)}, 400)
 
     def do_PATCH(self):
         route = urlparse(self.path).path
@@ -1663,7 +1863,9 @@ def run_server():
     init_logging()
     load_legacy_settings()
     init_db()
-    return ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    httpd.recombination = LibraryCalculator()
+    return httpd
 
 
 if __name__ == "__main__":
