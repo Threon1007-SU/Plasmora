@@ -114,6 +114,21 @@ class ArchiveTest(unittest.TestCase):
             server.export_one_plasmid(1, destination)
         self.assertEqual(destination.read_bytes(), self.contents[0])
 
+    def test_save_does_not_change_destination_to_a_different_existing_file(self):
+        selected = Path(self.temp.name) / 'existing.txt'
+        selected.write_bytes(b'keep selected file')
+        operations = [('.dna', lambda: server.export_one_plasmid(1, selected)),
+                      ('.zip', lambda: server.export_plasmids([1], selected)),
+                      ('.plasmora', lambda: server.backup_library(selected))]
+        for suffix, save in operations:
+            with self.subTest(suffix=suffix):
+                sibling = selected.with_suffix(suffix)
+                sibling.write_bytes(b'keep sibling')
+                with self.assertRaisesRegex(ValueError, '保存路径'):
+                    save()
+                self.assertEqual(sibling.read_bytes(), b'keep sibling')
+                self.assertEqual(selected.read_bytes(), b'keep selected file')
+
 
 if __name__ == "__main__":
     unittest.main()

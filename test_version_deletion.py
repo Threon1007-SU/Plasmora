@@ -65,6 +65,32 @@ class VersionDeletionTest(unittest.TestCase):
         server.restore_backup(backup)
         self.assertEqual(len(versions.list_versions(self.item_id)), 2)
 
+    def test_reopening_after_restoring_todays_copy_preserves_the_restored_copy(self):
+        rows = self.build_history()
+        deleted = versions.delete_version(self.item_id, rows[2]['id'])
+        restored = server.restore_trash(deleted['trashId'])
+        restored_id = restored['versionId']
+        with server.db() as c:
+            row = c.execute('SELECT path,snapshot_path FROM plasmid_versions WHERE id=?', (restored_id,)).fetchone()
+        restored_path = Path(row['path'])
+        restored_snapshot = Path(row['snapshot_path'])
+        restored_bytes = restored_path.read_bytes()
+
+        working = versions.prepare_edit(self.item_id)
+        self.assertNotEqual(working, restored_path)
+        self.assertEqual(working.read_bytes(), Path(rows[1]['path']).read_bytes())
+        self.assertEqual(versions.prepare_edit(self.item_id), working)
+        self.assertEqual(restored_path.read_bytes(), restored_bytes)
+        self.assertEqual(restored_snapshot.read_bytes(), restored_bytes)
+        self.assertEqual(versions.preview(self.item_id, restored_id)['primers'][0]['name'], 'Latest-F')
+
+        restored_path.write_bytes(primer_dna('Edited-from-history-F'))
+        versions.sync_path(restored_path)
+        self.assertEqual(server.managed_plasmid_path(self.item_id), working)
+        self.assertEqual(server.preview_plasmid(self.item_id)['primers'][0]['name'], 'Edited-from-history-F')
+        self.assertEqual(restored_path.read_bytes(), restored_bytes)
+        self.assertEqual(restored_snapshot.read_bytes(), restored_bytes)
+
     def test_delete_original_allowed_but_last_version_is_protected(self):
         rows = self.build_history()
         versions.delete_version(self.item_id, rows[0]['id'])

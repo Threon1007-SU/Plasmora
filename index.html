@@ -7,7 +7,7 @@
   <title>Plasmora · 本机质粒管理</title>
   <link rel="icon" type="image/png" href="app-icon.png" />
   <link rel="stylesheet" href="styles.css" />
-  <link rel="stylesheet" href="compat.css" />
+  <link rel="stylesheet" href="compat.css?v=0.10.3" />
   <link rel="stylesheet" href="themes.css" />
 </head>
 <body>
@@ -17,6 +17,7 @@
     <button class="nav-item active" data-view="library"><span class="nav-icon">◉</span><span>全部质粒</span><span class="nav-count" id="all-count">0</span></button>
     <button class="nav-item" data-view="favorites"><span class="nav-icon">★</span><span>我的收藏</span><span class="nav-count" id="favorite-count">0</span></button>
     <button class="nav-item" data-view="recent"><span class="nav-icon">◷</span><span>最近查看</span><span class="nav-count" id="recent-count">0</span></button>
+    <button class="nav-item" data-view="recombination"><span class="nav-icon">⚗</span><span>重组计算</span></button>
     <div class="nav-section"><span>我的分组</span><button class="icon-button" id="add-group" title="新建分组">＋</button></div>
     <div class="group-list" id="group-list"></div>
     <div class="sidebar-bottom">
@@ -32,8 +33,9 @@
       <div class="breadcrumbs"><span>仓库</span><i>/</i><strong id="crumb-current">全部质粒</strong></div>
       <div class="top-actions"><span class="local-pill"><span class="status-dot"></span>本机模式</span><button id="sync-repository" class="button button-quiet" title="检查在 SnapGene 等程序中修改的原件">↻ <span>同步仓库</span></button><button id="choose-storage" class="button button-quiet">⚙ <span>存储位置</span></button><button id="import-plasmids" class="button button-gold">＋ <span>导入质粒</span></button></div>
     </header>
+    <section id="recombination-view" class="view hidden"><iframe id="recombination-frame" title="批量重组体系计算"></iframe></section>
     <section id="library-view" class="view">
-      <div class="page-heading"><div><p class="eyebrow">PLASMID COLLECTION</p><h1 id="page-title">全部质粒</h1><p class="subtitle">导入文件存放于：<span id="repo-path">读取中…</span></p></div><div class="heading-controls"><button class="button" id="bulk-export">⇩ 批量导出</button><button class="button button-gold hidden" id="add-to-group">＋ 从全部质粒添加</button><div class="heading-stat"><span id="stat-count">0</span><small>个质粒</small></div></div></div>
+      <div class="page-heading"><div><p class="eyebrow">PLASMID COLLECTION</p><h1 id="page-title">全部质粒</h1><p class="subtitle">导入文件存放于：<span id="repo-path">读取中…</span></p></div><div class="heading-controls"><button class="button" id="bulk-recombination">⚗ 重组计算</button><button class="button" id="bulk-export">⇩ 批量导出</button><button class="button button-gold hidden" id="add-to-group">＋ 从全部质粒添加</button><div class="heading-stat"><span id="stat-count">0</span><small>个质粒</small></div></div></div>
       <div class="workspace-grid">
         <section class="list-panel glass-panel">
           <div class="list-toolbar"><label class="search-box"><span>⌕</span><input id="search" placeholder="搜索文件名、feature 或同义词…" autocomplete="off"/><kbd>Enter</kbd></label><label class="sort-control"><span>排序</span><select id="sort-order" aria-label="质粒列表排序"><option value="name_asc">文件名 A→Z</option><option value="name_desc">文件名 Z→A</option><option value="import_new">最近导入</option><option value="import_old">最早导入</option><option value="size_large">文件最大优先</option><option value="size_small">文件最小优先</option></select></label></div>
@@ -69,8 +71,9 @@
   <div class="modal-backdrop hidden" id="import-conflict-modal"><div class="modal action-dialog glass-panel" role="dialog" aria-modal="true" aria-labelledby="import-conflict-title"><button class="icon-button close-modal" id="close-import-conflict" aria-label="停止导入">×</button><p class="eyebrow">NAME CONFLICT</p><h2 id="import-conflict-title">发现同名质粒</h2><p class="subtitle" id="import-conflict-progress"></p><div id="import-conflict-content"></div></div></div>
   <div class="modal-backdrop hidden" id="close-choice-modal"><div class="modal action-dialog glass-panel" role="dialog" aria-modal="true" aria-labelledby="close-choice-title"><p class="eyebrow">CLOSE PLASMORA</p><h2 id="close-choice-title">关闭窗口</h2><p class="subtitle">希望 Plasmora 接下来怎么运行？</p><label class="close-remember"><input type="checkbox" id="remember-close-choice"/><span>记住我的选择，不再提示</span></label><div class="dialog-buttons"><button class="button" id="cancel-close-choice" type="button">取消</button><button class="button" id="close-to-tray" type="button">最小化到托盘</button><button class="button button-gold" id="close-quit" type="button">直接关闭</button></div></div></div>
   <div class="modal-backdrop hidden" id="operation-progress"><div class="modal action-dialog glass-panel" role="status" aria-live="polite"><p class="eyebrow">WORK IN PROGRESS</p><h2 id="operation-title">正在处理</h2><p class="subtitle" id="operation-message">正在准备…</p><progress id="operation-bar" max="1" value="0"></progress><p class="operation-count" id="operation-count"></p><div class="dialog-buttons"><button class="button" id="cancel-operation" type="button">完成当前文件后取消</button></div></div></div>
-  <script src="app.js"></script>
+  <script src="app.js?v=0.10.3"></script>
   <script src="history.js"></script>
-  <script src="enhancements.js"></script>
+  <script src="enhancements.js?v=0.10.3"></script>
+  <script src="recombination.js?v=0.10.3"></script>
 </body>
 </html>

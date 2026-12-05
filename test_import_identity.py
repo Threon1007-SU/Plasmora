@@ -97,6 +97,19 @@ class ImportIdentityTest(unittest.TestCase):
         self.assertEqual(len(missing["errors"]), 1)
         self.assertEqual(len(server.get_plasmids()), 1)
 
+    def test_replace_memberships_preserves_previous_selection_on_failure(self):
+        item = server.import_one(self.source('input', 'sample.dna', dna_bytes(b'ATGC')))['id']
+        with server.db() as c:
+            c.executemany("INSERT INTO groups(id,name,created_at) VALUES(?,?,'2026-10-08')", [(1, 'First'), (2, 'Second')])
+        server.set_plasmid_groups(item, [1])
+        with self.assertRaisesRegex(ValueError, '已删除的分组'):
+            server.set_plasmid_groups(item, [2, 99])
+        self.assertEqual(server.get_plasmids()[0]['groupIds'], [1])
+        server.set_plasmid_groups(item, [2, 2])
+        self.assertEqual(server.get_plasmids()[0]['groupIds'], [2])
+        server.set_plasmid_groups(item, [])
+        self.assertEqual(server.get_plasmids()[0]['groupIds'], [])
+
     def test_same_name_decisions_mark_old_and_new_and_preserve_metadata(self):
         first_content = dna_bytes(b"ATGC")
         first = server.import_one(self.source("input-1", "same.dna", first_content))

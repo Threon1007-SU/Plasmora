@@ -6,8 +6,10 @@ const source = fs.readFileSync('app.js', 'utf8');
 const boundary = source.indexOf("$('#search').addEventListener");
 assert.ok(boundary > 0, 'Could not isolate app initialization');
 const context = {Intl};
-vm.runInNewContext(`${source.slice(0, boundary)}\nglobalThis.hooks={state,matches,pickerMatches,filtered,sortedPlasmids,dragExportDescriptor,renderPrimers,renderPreviewMode,hitBadge};`, context);
-const {state, matches, pickerMatches, filtered, sortedPlasmids, dragExportDescriptor, renderPrimers, renderPreviewMode, hitBadge} = context.hooks;
+const historySource = fs.readFileSync('history.js', 'utf8');
+vm.runInNewContext(historySource.slice(0, historySource.indexOf("$('#history-back').onclick")), context);
+vm.runInNewContext(`${source.slice(0, boundary)}\nglobalThis.hooks={state,matches,pickerMatches,filtered,sortedPlasmids,dragExportDescriptor,renderPrimers,renderPreviewMode,renderPreviewContent,hitBadge};`, context);
+const {state, matches, pickerMatches, filtered, sortedPlasmids, dragExportDescriptor, renderPrimers, renderPreviewMode, renderPreviewContent, hitBadge} = context.hooks;
 
 state.synonymClusters = [{id: 1, terms: ['ITPR1', 'IP3R1']}];
 state.plasmids = [
@@ -52,6 +54,17 @@ assert.doesNotMatch(renderPrimers(primerPreview), /Tm null/);
 state.primerQuery = 'missing';
 assert.match(renderPrimers(primerPreview), /没有匹配的引物/);
 state.primerQuery = '';
+const alignmentPreview = {alignments: [{name: 'Read <1>', firstSeenAt: null},
+  {name: 'Read 2', firstSeenAt: '2026-10-08T10:15:00+08:00'}], alignmentFileDate: '2026-10-08'};
+state.previewMode = 'alignments';
+assert.match(renderPreviewMode(alignmentPreview), /引物信息 .*序列比对信息 <span>2<\/span>/);
+assert.match(renderPreviewMode(alignmentPreview), /data-preview-mode="alignments" aria-pressed="true"/);
+assert.match(renderPreviewContent(alignmentPreview), /Read &lt;1&gt;<\/td><td>未记录/);
+assert.match(renderPreviewContent(alignmentPreview), /首次发现时间/);
+assert.match(renderPreviewContent(alignmentPreview), /Read 2<\/td><td><time datetime="2026-10-08T10:15:00\+08:00">/);
+assert.match(renderPreviewContent(alignmentPreview), /文件修改日期（SnapGene） <time datetime="2026-10-08">/);
+assert.match(renderPreviewContent({}), /未保存序列比对记录/);
+state.previewMode = 'plasmid';
 state.searchPrimers = false;
 state.view = 'favorites';
 state.search = '';
@@ -61,7 +74,116 @@ assert.deepEqual(Array.from(sortedPlasmids(filtered()), p => p.id), [2, 1]);
 assert.equal(dragExportDescriptor({id: 7, name: 'JH:sample.dna'}, 'http://127.0.0.1:1234'), 'application/octet-stream:JH_sample.dna:http://127.0.0.1:1234/api/file/7');
 console.log('Frontend search scopes and collections: OK');
 
-const historySource = fs.readFileSync('history.js','utf8');
+async function verifyNoteSavesDuringEditing() {
+  const scope = {Intl};
+  vm.runInNewContext(source.slice(0, boundary) + `
+    globalThis.noteHooks={state,renderNote,bindNoteEditor,savePlasmidNote,
+      configure(send,notify){api=send;renderList=()=>{};toast=notify;}};
+  `, scope);
+  const {state: noteState, renderNote, bindNoteEditor, savePlasmidNote, configure} = scope.noteHooks;
+  const requests = [], messages = [];
+  configure((path, options) => new Promise((resolve, reject) => {
+    requests.push({path, note: JSON.parse(options.body).note, resolve, reject});
+  }), message => messages.push(message));
+  noteState.plasmids = [{id: 7, note: ''}];
+  const input = {value: 'first saved text'}, length = {}, button = {};
+  bindNoteEditor(7, input, length, button);
+  input.oninput();
+  const firstSave = button.onclick();
+  await Promise.resolve();
+  assert.equal(requests[0].note, 'first saved text');
+  assert.equal(button.disabled, true);
+
+  input.value = 'first saved text plus a new draft';
+  input.oninput();
+  noteState.plasmids = [{id: 7, note: ''}]; // The library can reload during the request.
+  requests[0].resolve({note: requests[0].note});
+  await firstSave;
+  assert.equal(noteState.plasmids[0].note, 'first saved text');
+  assert.equal(noteState.noteDrafts[7], input.value);
+  assert.match(renderNote(noteState.plasmids[0]), /first saved text plus a new draft/);
+  assert.match(messages.at(-1), /后续修改仍是草稿/);
+
+  const secondSave = button.onclick();
+  await Promise.resolve();
+  input.value = '';
+  input.oninput();
+  const finalSave = savePlasmidNote(7, input.value);
+  await Promise.resolve();
+  assert.equal(requests.length, 2, 'A later save must wait for the pending request');
+  requests[1].reject(new Error('保存失败'));
+  await secondSave;
+  assert.equal(noteState.noteDrafts[7], '', 'A failed save must retain the latest draft, even when cleared');
+  assert.equal(requests[2].note, '');
+  requests[2].resolve({note: ''});
+  await finalSave;
+  assert.equal(noteState.plasmids[0].note, '');
+  assert.equal(Object.hasOwn(noteState.noteDrafts, 7), false);
+  console.log('Notes typed during save survive redraws and later saves run in order: OK');
+}
+verifyNoteSavesDuringEditing().catch(error => {console.error(error); process.exitCode = 1;});
+
+async function verifyOriginalPreviewInvalidation() {
+  const scope = {Intl};
+  vm.runInNewContext(source.slice(0, boundary) + `
+    globalThis.previewHooks={state,loadPreview,loadPlasmids,configure(send,draw){api=send;renderDetail=draw;}};
+  `, scope);
+  const {state, loadPreview, loadPlasmids, configure} = scope.previewHooks;
+  const requests = [];
+  let redraws = 0;
+  configure(() => new Promise(resolve => requests.push(resolve)), () => redraws++);
+  state.selected = 7;
+  const beforeRestore = loadPreview(7);
+  state.previews = {};
+  const restored = loadPreview(7);
+  requests[1]({alignments: [{name:'Restored sequence'}]});
+  await restored;
+  requests[0]({alignments: [{name:'Original sequence'}]});
+  await beforeRestore;
+  assert.equal(state.previews[7].alignments[0].name,'Restored sequence');
+  assert.equal(redraws,1);
+  const olderList = loadPlasmids();
+  const newerList = loadPlasmids();
+  requests[3]({plasmids:[{id:7,name:'Restored plasmid'}]});
+  await newerList;
+  requests[2]({plasmids:[{id:7,name:'Original plasmid'}]});
+  await olderList;
+  assert.equal(state.plasmids[0].name,'Restored plasmid');
+}
+verifyOriginalPreviewInvalidation().catch(error => {console.error(error); process.exitCode = 1;});
+
+async function verifyDeletedPlasmidNote() {
+  const confirm = {}, cancel = {};
+  const scope = {Intl, document:{querySelector:key => key==='#confirm-delete'?confirm:cancel}, invalidateVersionPreviews:()=>{}};
+  vm.runInNewContext(source.slice(0, boundary) + `
+    globalThis.deletionHooks={state,openDeletePlasmid,savePlasmidNote,renderNote,configure(send){
+      api=send;openActionDialog=closeActionDialog=render=toast=()=>{};
+      loadPlasmids=async()=>{state.plasmids=[];};loadGroups=async()=>{};
+    }};
+  `, scope);
+  const {state, openDeletePlasmid, savePlasmidNote, renderNote, configure} = scope.deletionHooks;
+  const calls=[];
+  let finishNote;
+  configure((path,options)=>{
+    calls.push(options.method);
+    if(options.method==='DELETE')return Promise.resolve({ok:true});
+    return new Promise(resolve=>{finishNote=resolve;});
+  });
+  state.plasmids=[{id:7,name:'Old record',note:''}];
+  state.noteDrafts[7]='Unsaved draft';
+  const saving=savePlasmidNote(7,'Previously submitted note');
+  await Promise.resolve();
+  openDeletePlasmid(7);
+  const deleting=confirm.onclick();
+  await Promise.resolve();
+  assert.deepEqual(calls,['PATCH']);
+  finishNote({note:'Previously submitted note'});
+  await Promise.all([saving,deleting]);
+  assert.deepEqual(calls,['PATCH','DELETE']);
+  assert.doesNotMatch(renderNote({id:7,note:''}),/Unsaved draft/);
+}
+verifyDeletedPlasmidNote().catch(error => {console.error(error); process.exitCode = 1;});
+
 const historyContext = {Date,esc:context.hooks.esc||((s)=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])))};
 vm.runInNewContext(historySource.slice(0,historySource.indexOf("$('#history-back').onclick"))+'\nglobalThis.renderEntries=renderVersionEntries;globalThis.versionActions=openVersionActions;', historyContext);
 const historyMarkup=historyContext.renderEntries([{id:3,name:'<unsafe>.dna',time:'2026-10-08T12:00:00+08:00',latest:true,original:false,size:2048}],3);
@@ -118,10 +240,10 @@ async function verifyBackgroundRepositoryUpdates() {
       return elements.get(selector);
     }},
     state: backgroundState, toast: message => messages.push(message),
-    api: async (path, options) => {
+    savePlasmidNote: async (id, note) => {
       if (noteSaveFails) throw new Error('保存失败');
-      savedNotes.push([path, JSON.parse(options.body).note]);
-      return {};
+      savedNotes.push([`/api/plasmids/${id}/note`, note]);
+      delete backgroundState.noteDrafts[id];
     },
     loadPlasmids: async () => {}, renderList: () => listRenders++, renderDetail: () => detailRenders++,
     setInterval: (handler, delay) => timers.push([handler, delay]),
@@ -246,3 +368,5 @@ async function verifyHistoryCacheAndRecovery(){
   console.log('History re-entry, in-flight invalidation, restore reset and incomplete recovery notice: OK');
 }
 verifyHistoryCacheAndRecovery().catch(error=>{console.error(error);process.exitCode=1});
+
+require('./test_recombination_frontend.js');

@@ -1,5 +1,5 @@
 #define AppName "Plasmora"
-#define AppVersion "0.9.3"
+#define AppVersion "0.10.4"
 #define AppPublisher "本机个人工具"
 #define AppExeName "Plasmora.exe"
 
@@ -27,7 +27,7 @@ CloseApplications=no
 RestartApplications=no
 
 [Languages]
-Name: "chinesesimp"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"
+Name: "chinesesimp"; MessagesFile: "ChineseSimplified.isl"
 
 [Files]
 Source: "dist\{#AppExeName}"; DestDir: "{app}"; Flags: ignoreversion

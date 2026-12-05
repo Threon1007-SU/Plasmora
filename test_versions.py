@@ -1,5 +1,6 @@
 import tempfile
 import unittest
+from datetime import datetime
 from pathlib import Path
 from unittest.mock import patch
 
@@ -8,6 +9,11 @@ import versions
 from repository_watch import RepositoryWatcher
 from test_primers import primer_dna
 from test_stability import dna_bytes
+
+
+def xml_packet(tag, xml):
+    payload = xml.encode('utf-8')
+    return bytes([tag]) + len(payload).to_bytes(4, 'big') + payload
 
 
 class DailyVersionsTest(unittest.TestCase):
@@ -69,6 +75,93 @@ class DailyVersionsTest(unittest.TestCase):
         old = next(v for v in versions.list_versions(self.item_id) if '2026-10-08' in v['name'])
         self.assertEqual(versions.preview(self.item_id, old['id'])['primers'][0]['name'], 'Yesterday-F')
 
+    def test_alignment_preview_reads_each_versions_own_records(self):
+        clock = self.enterContext(patch.object(server, 'datetime', wraps=datetime))
+        old_observation = datetime.fromisoformat('2026-10-08T19:30:00+08:00')
+        new_observation = datetime.fromisoformat('2026-10-09T19:30:00+08:00')
+        clock.now.return_value = old_observation
+
+        self.assertEqual(versions.preview(self.item_id, 0)['alignments'], [])
+        self.original.write_bytes(self.original_bytes + xml_packet(0x11,
+            '<AlignableSequences trimStringency="Medium">'
+            '<Sequence name="Read &amp; 1.ab1" ID="0" isTrace="1" use="0" sortOrder="0"/>'
+            '<Sequence name="Read 2" ID="1" sortOrder="1" alignedAt="2026-10-08T10:15:00+08:00"/>'
+            '</AlignableSequences>') + xml_packet(0x06, '<Notes><LastModified>2026.10.8</LastModified></Notes>'))
+        versions.set_enabled(True)
+        self.day = '2026-10-09'
+        clock.now.return_value = new_observation
+        working = versions.prepare_edit(self.item_id)
+        working.write_bytes(self.original_bytes + xml_packet(0x11,
+            '<AlignableSequences><Sequence name="New read" ID="0" sortOrder="0"/></AlignableSequences>')
+            + xml_packet(0x06, '<Notes><LastModified>2026.10.9</LastModified></Notes>'))
+        with patch.object(versions, 'now', return_value=new_observation.isoformat()):
+            current = server.preview_plasmid(self.item_id)
+        new_stamp = new_observation.astimezone().isoformat(timespec='seconds')
+        self.assertEqual(current['alignments'], [{'name': 'New read', 'alignedAt': None, 'firstSeenAt': new_stamp}])
+        self.assertEqual(current['alignmentFileDate'], '2026-10-09')
+        original_id = next(v['id'] for v in versions.list_versions(self.item_id) if v['original'])
+        historical = versions.preview(self.item_id, original_id)
+        old_stamp = old_observation.astimezone().isoformat(timespec='seconds')
+        self.assertEqual(historical['alignments'], [
+            {'name': 'Read & 1.ab1', 'alignedAt': None, 'firstSeenAt': old_stamp},
+            {'name': 'Read 2', 'alignedAt': '2026-10-08T10:15:00+08:00', 'firstSeenAt': old_stamp},
+        ])
+        self.assertEqual(historical['alignmentFileDate'], '2026-10-08')
+
+    def test_alignment_first_seen_is_recovered_from_the_earliest_matching_snapshot(self):
+        versions.set_enabled(True)
+        self.day = '2026-11-24'
+        versions.prepare_edit(self.item_id)
+        read = '<Sequence name="Read 1" ID="0"/>'
+        genome = '<Sequence name="Read 1.genome" ID="1"/>'
+        for day, entries in [('2026-11-26', read), ('2026-11-27', read + genome)]:
+            self.day = day
+            working = versions.prepare_edit(self.item_id)
+            working.write_bytes(self.original_bytes + xml_packet(
+                0x11, f'<AlignableSequences>{entries}</AlignableSequences>'))
+            server.sync_plasmid_if_changed(self.item_id)
+        revisions = versions.list_versions(self.item_id)
+        first_version = next(v for v in revisions if v['time'].startswith('2026-11-26'))
+        with server.db() as c:
+            c.execute('UPDATE library_plasmids SET alignment_first_seen=NULL WHERE id=?', (self.item_id,))
+        clock = self.enterContext(patch.object(server, 'datetime', wraps=datetime))
+        clock.now.return_value = datetime.fromisoformat('2026-12-02T19:16:42+08:00')
+        server.sync_plasmid_if_changed(self.item_id)  # Simulate indexing an existing library for the first time.
+
+        historical = versions.preview(self.item_id, first_version['id'])
+        self.assertEqual([(a['name'], a['firstSeenAt']) for a in historical['alignments']],
+                         [('Read 1', '2026-11-26T12:00:00+08:00')])
+        current = server.preview_plasmid(self.item_id)
+        self.assertEqual([(a['name'], a['firstSeenAt']) for a in current['alignments']],
+                         [('Read 1', '2026-11-26T12:00:00+08:00'),
+                          ('Read 1.genome', '2026-11-27T12:00:00+08:00')])
+        versions.delete_version(self.item_id, first_version['id'])
+        self.assertEqual(server.preview_plasmid(self.item_id)['alignments'], current['alignments'])
+
+    def test_alignment_first_seen_survives_removal_reappearance_and_trash_restore(self):
+        alignment = self.original_bytes + xml_packet(0x11,
+            '<AlignableSequences><Sequence name="Read 1" ID="0"/></AlignableSequences>')
+        self.original.write_bytes(alignment)
+        server.sync_plasmid_if_changed(self.item_id)
+        with server.db() as c:
+            c.execute('ALTER TABLE library_plasmids DROP COLUMN alignment_first_seen')
+        server.init_db()
+
+        clock = self.enterContext(patch.object(server, 'datetime', wraps=datetime))
+        first_seen = datetime.fromisoformat('2026-10-09T19:30:00+08:00')
+        clock.now.return_value = first_seen
+        server.sync_changed_plasmids()  # Index an existing file whose content has not changed.
+        expected = first_seen.astimezone().isoformat(timespec='seconds')
+
+        clock.now.return_value = datetime.fromisoformat('2026-10-10T19:30:00+08:00')
+        self.original.write_bytes(self.original_bytes)
+        self.assertEqual(server.preview_plasmid(self.item_id)['alignments'], [])
+        self.original.write_bytes(alignment)
+        self.assertEqual(server.preview_plasmid(self.item_id)['alignments'][0]['firstSeenAt'], expected)
+        trash_id = server.delete_plasmid(self.item_id)['trashId']
+        restored = server.restore_trash(trash_id)
+        self.assertEqual(server.preview_plasmid(restored['id'])['alignments'][0]['firstSeenAt'], expected)
+
     def test_already_open_original_and_historical_save_are_captured_by_watcher(self):
         versions.set_enabled(True)
         self.original.write_bytes(primer_dna('First-save-F'))
@@ -84,6 +177,61 @@ class DailyVersionsTest(unittest.TestCase):
         self.assertEqual(self.original.read_bytes(), self.original_bytes)
         self.assertEqual(server.preview_plasmid(self.item_id)['primers'][0]['name'], 'Second-save-F')
         self.assertEqual(len(versions.list_versions(self.item_id)), 2)
+
+    def test_conflicting_edit_does_not_advance_version_or_replace_snapshot(self):
+        versions.set_enabled(True)
+        other = self.root / 'other.dna'
+        conflicting = primer_dna('Conflicting-F')
+        other.write_bytes(conflicting)
+        other_id = server.import_one(other)['id']
+        server.rename_plasmid(other_id, 'construct.dna')
+        before = versions.list_versions(self.item_id)
+        self.original.write_bytes(conflicting)
+        with self.assertRaisesRegex(ValueError, '同名质粒'):
+            server.sync_plasmid_if_changed(self.item_id)
+        self.assertEqual(versions.list_versions(self.item_id), before)
+        self.assertEqual(server.managed_plasmid_path(self.item_id), self.original)
+        self.assertEqual(self.original.read_bytes(), conflicting)
+        self.assertEqual(server.get_plasmids()[0]['primerNames'], ['Original-F', 'Unbound-R'])
+
+    def test_failed_index_transaction_does_not_overwrite_todays_public_copy(self):
+        versions.set_enabled(True)
+        working = versions.prepare_edit(self.item_id)
+        working.write_bytes(primer_dna('Working-F'))
+        server.sync_plasmid_if_changed(self.item_id)
+        saved = working.read_bytes()
+        before = versions.list_versions(self.item_id)
+        incoming = primer_dna('From-Original-F')
+        self.original.write_bytes(incoming)
+        with patch.object(server, 'save_primer_index', side_effect=OSError('index unavailable')):
+            with self.assertRaisesRegex(OSError, 'index unavailable'):
+                versions.sync_path(self.original)
+        self.assertEqual(working.read_bytes(), saved)
+        self.assertEqual(self.original.read_bytes(), incoming)
+        self.assertEqual(versions.list_versions(self.item_id), before)
+        self.assertTrue(versions.sync_path(self.original))
+        self.assertEqual(working.read_bytes(), incoming)
+        self.assertEqual(self.original.read_bytes(), self.original_bytes)
+        self.assertEqual(server.get_plasmids()[0]['primerNames'], ['From-Original-F', 'Unbound-R'])
+
+    def test_new_external_save_survives_restoration_of_protected_original(self):
+        versions.set_enabled(True)
+        first, newer = primer_dna('First-F'), primer_dna('Second-Save-F')
+        self.original.write_bytes(first)
+        create_snapshot = versions.snapshot
+
+        def save_again_after_snapshot(source, digest, size):
+            saved = create_snapshot(source, digest, size)
+            self.original.write_bytes(newer)
+            return saved
+
+        with patch.object(versions, 'snapshot', side_effect=save_again_after_snapshot):
+            self.assertTrue(server.sync_plasmid_if_changed(self.item_id))
+        self.assertEqual(server.managed_plasmid_path(self.item_id).read_bytes(), first)
+        self.assertEqual(self.original.read_bytes(), newer)
+        self.assertTrue(versions.sync_path(self.original))
+        self.assertEqual(server.managed_plasmid_path(self.item_id).read_bytes(), newer)
+        self.assertEqual(self.original.read_bytes(), self.original_bytes)
 
     def test_disabled_setting_keeps_history_and_edits_latest_without_daily_split(self):
         versions.set_enabled(True)
