@@ -1,0 +1,5 @@
+/* The parent document supplies the active Plasmora theme variables. */
+html[data-theme="paper"],html[data-theme="corporate-clean"]{color-scheme:light}
+.modal{background:color-mix(in srgb,var(--text) 5%,var(--ink))}
+.pairing-name{display:grid;gap:6px;margin-top:10px;color:var(--muted);font-size:14px}
+.pairing-name input{width:min(100%,36ch);color:var(--text)}
