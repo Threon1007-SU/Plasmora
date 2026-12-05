@@ -116,8 +116,7 @@ window.plasmoraPrepareForUpdate = async () => {
     for (const [id, note] of Object.entries(state.noteDrafts)) {
       // Deleted records can leave a draft in memory; they no longer need saving.
       if (!state.plasmids.some(item => item.id === Number(id))) continue;
-      await api(`/api/plasmids/${id}/note`, {method: 'PATCH', body: JSON.stringify({note})});
-      delete state.noteDrafts[id];
+      await savePlasmidNote(Number(id), note);
     }
     toast('备注已保存，正在退出以安装更新…');
     return {ready: true};

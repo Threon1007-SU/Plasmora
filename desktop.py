@@ -359,6 +359,32 @@ class DesktopApi:
         except Exception as exc:
             return {"error": str(exc)}
 
+    def export_recombination(self):
+        try:
+            # Freeze a validated CSV before opening the native save dialog.
+            with self._calculator.lock:
+                content = self._calculator.export()
+            selected = self._window.create_file_dialog(
+                webview.FileDialog.SAVE, directory=str(Path.home() / 'Documents'),
+                save_filename=f'Plasmora-重组体系-{datetime.now():%Y%m%d-%H%M}.csv',
+                file_types=('CSV 表格 (*.csv)',),
+            )
+            if not selected:
+                return {'cancelled': True}
+            destination = server.output_path(selected[0], '.csv')
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            fd, name = tempfile.mkstemp(prefix='.plasmora-assembly-', dir=destination.parent)
+            temporary = Path(name)
+            try:
+                with os.fdopen(fd, 'wb') as output:
+                    output.write(content)
+                os.replace(temporary, destination)
+            finally:
+                temporary.unlink(missing_ok=True)
+            return {'ok': True, 'path': str(destination)}
+        except Exception as exc:
+            return {'error': str(exc)}
+
     def open_in_snapgene(self, plasmid_id, version_id=None):
         try:
             import versions
@@ -537,6 +563,7 @@ def main():
     httpd = server.run_server()
     threading.Thread(target=httpd.serve_forever, name="plasmid-local-api", daemon=True).start()
     api = DesktopApi()
+    api._calculator = httpd.recombination
     window = webview.create_window(
         "Plasmora",
         f"http://127.0.0.1:{httpd.server_address[1]}",

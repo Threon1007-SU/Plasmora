@@ -1,14 +1,62 @@
 import json
 import hashlib
+import io
 import tempfile
 import threading
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 import server
+
+
+class LocalHandlerTest(unittest.TestCase):
+    def request(self, method, path, payload=b'', headers=None):
+        fields = {'Host': '127.0.0.1:8765', 'Content-Length': str(len(payload)), **(headers or {})}
+        raw = f'{method} {path} HTTP/1.1\r\n' + ''.join(f'{k}: {v}\r\n' for k, v in fields.items()) + '\r\n'
+        output = bytearray()
+        connection = SimpleNamespace(makefile=lambda *_: io.BytesIO(raw.encode('ascii') + payload), sendall=output.extend)
+        local_server = SimpleNamespace(server_port=8765, recombination=server.LibraryCalculator())
+        server.Handler(connection, ('127.0.0.1', 12000), local_server)
+        status = int(output.split(b' ', 2)[1])
+        return status, bytes(output.partition(b'\r\n\r\n')[2])
+
+    def test_write_requires_local_host_and_origin_when_present(self):
+        with patch.object(server, 'mark_plasmid_viewed', return_value='now') as mark:
+            path = '/api/plasmids/1/view'
+            for headers in ({'Host': 'example.com:8765'}, {'Origin': 'https://example.com'}):
+                status, _ = self.request('POST', path, b'{}', headers)
+                self.assertEqual(status, 403)
+            mark.assert_not_called()
+            self.assertEqual(self.request('POST', path, b'{}')[0], 200)
+            self.assertEqual(self.request('POST', path, b'{}', {
+                'Host': 'localhost:8765', 'Origin': 'http://localhost:8765',
+            })[0], 200)
+            self.assertEqual(mark.call_count, 2)
+
+    def test_invalid_json_or_length_returns_bad_request_without_writing(self):
+        with patch.object(server, 'mark_plasmid_viewed') as mark:
+            path = '/api/plasmids/1/view'
+            for payload, headers in ((b'{', {}), (b'[]', {}), (b'', {'Content-Length': '-1'}),
+                                     (b'', {'Content-Length': '1048577'}), (b'', {'Content-Length': '5'})):
+                status, response = self.request('POST', path, payload, headers)
+                self.assertEqual(status, 400)
+                self.assertIn('error', json.loads(response))
+            mark.assert_not_called()
+
+    def test_head_only_serves_public_assets(self):
+        self.assertEqual(self.request('HEAD', '/index.html'), (200, b''))
+        self.assertEqual(self.request('HEAD', '/server.py'), (404, b''))
+
+    def test_group_update_route_and_exact_recombination_action(self):
+        with patch.object(server, 'set_plasmid_groups') as update:
+            self.assertEqual(self.request('POST', '/api/plasmids/7/groups', b'{"group_ids":[2,3]}')[0], 200)
+            update.assert_called_once_with(7, [2, 3])
+        self.assertEqual(self.request('POST', '/api/recombination/state', b'{}')[0], 200)
+        self.assertEqual(self.request('POST', '/api/recombination/nested/clear', b'{}')[0], 400)
 
 
 class LibraryActionsTest(unittest.TestCase):
