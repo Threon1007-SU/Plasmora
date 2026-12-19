@@ -12,18 +12,40 @@ function resetHistoryState(){
  delete state.historyReturn;
 }
 
-function renderVersionEntries(items,selected){
- return items.map(version=>`<button type="button" class="history-card ${version.id===selected?'selected':''}" data-version-id="${version.id}"><time>${esc(formatVersionTime(version.time))}</time><strong>${esc(version.name)}</strong><span>${version.latest?'最新版本 · ':''}${version.original?'导入原件':'日副本'} · ${(version.size/1024).toFixed(1)} KB</span></button>`).join('');
+function renderVersionEntries(items,selected,compareIds=[]){
+ const cmpSet=new Set(compareIds||[]);
+ return items.map(version=>`<div class="history-card-wrap"><label class="history-compare-check" title="勾选两个版本进行比较"><input type="checkbox" data-compare-version="${version.id}" ${cmpSet.has(version.id)?'checked':''} aria-label="选择 ${esc(version.name)} 用于比较"/></label><button type="button" class="history-card ${version.id===selected?'selected':''}" data-version-id="${version.id}"><time>${esc(formatVersionTime(version.time))}</time><strong>${esc(version.name)}</strong><span>${version.latest?'最新版本 · ':''}${version.original?'导入原件':'日副本'} · ${(version.size/1024).toFixed(1)} KB</span></button></div>`).join('');
 }
 
 function drawHistoryList(){
  $('#history-title').textContent=state.plasmids.find(p=>p.id===state.historyPlasmid)?.name||'文件副本';
  $('#history-count').textContent=`${state.historyItems.length} 个`;
- $('#history-list').innerHTML=renderVersionEntries(state.historyItems,state.historyVersion);
+ const validIds=new Set(state.historyItems.map(v=>v.id));
+ state.historyCompareIds=(state.historyCompareIds||[]).filter(id=>validIds.has(id));
+ $('#history-list').innerHTML=renderVersionEntries(state.historyItems,state.historyVersion,state.historyCompareIds);
+ const cmpBtn=$('#history-compare-selected');
+ if(cmpBtn)cmpBtn.classList.toggle('hidden',state.historyCompareIds.length!==2);
+ $('#history-list').querySelectorAll('[data-compare-version]').forEach(cb=>{
+  cb.onchange=()=>{
+   const vid=Number(cb.dataset.compareVersion);
+   if(cb.checked){
+    if(state.historyCompareIds.length>=2){
+     cb.checked=false;
+     toast('一次最多选择两个版本比较');
+     return;
+    }
+    state.historyCompareIds.push(vid);
+   }else{
+    state.historyCompareIds=state.historyCompareIds.filter(x=>x!==vid);
+   }
+   if(cmpBtn)cmpBtn.classList.toggle('hidden',state.historyCompareIds.length!==2);
+  };
+ });
  $('#history-list').querySelectorAll('[data-version-id]').forEach(button=>{
   const versionId=Number(button.dataset.versionId);
   button.onclick=()=>{
    state.historyVersion=versionId;state.activeFeature=null;state.featureQuery='';state.primerQuery='';
+   state.highlightRange=null;
    drawHistoryList();renderDetail();
   };
   button.oncontextmenu=event=>{
@@ -135,8 +157,27 @@ function attachVersionSubmenu(id){
 
 $('#history-back').onclick=()=>{
  const previous=state.historyReturn||{view:'library',groupFilter:null,selected:state.historyPlasmid};
- Object.assign(state,previous);$('#history-detail-panel').replaceChildren();render();
+ Object.assign(state,previous);state.historyCompareIds=[];$('#history-detail-panel').replaceChildren();render();
 };
+$('#history-compare-selected')?.addEventListener('click',()=>{
+ if((state.historyCompareIds||[]).length!==2||typeof openCompareWithTargets!=='function')return;
+ // Order older as reference, newer as query
+ const items=state.historyItems;
+ const [a,b]=state.historyCompareIds.map(vid=>items.find(v=>v.id===vid)).filter(Boolean);
+ if(!a||!b)return;
+ const [refV,qryV]=String(a.time||'').localeCompare(String(b.time||''))<=0?[a,b]:[b,a];
+ openCompareWithTargets(
+  {kind:'version',plasmidId:state.historyPlasmid,versionId:refV.id},
+  {kind:'version',plasmidId:state.historyPlasmid,versionId:qryV.id}
+ );
+});
+$('#history-compare-cross')?.addEventListener('click',()=>{
+ if(typeof openCompareWithTargets!=='function')return;
+ openCompareWithTargets(
+  {kind:'version',plasmidId:state.historyPlasmid,versionId:state.historyVersion},
+  null
+ );
+});
 $('#daily-versions').onchange=async e=>{
  const checkbox=e.target,requested=checkbox.checked;checkbox.disabled=true;
  $('#daily-versions-status').textContent=requested?'正在保护现有原件，请稍候…':'正在保存设置…';

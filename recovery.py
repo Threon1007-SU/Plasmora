@@ -33,6 +33,11 @@ def capture_repository(destination, reason, progress=None, cancel=None):
                 for key, kind in (('path', 'history'), ('snapshot_path', 'snapshot')):
                     add(row[key], {'kind': kind, 'plasmidId': row['plasmid_id'], 'versionId': row['id'],
                                    'name': row['name'], 'sha256': row['sha256'], 'size': row['file_size']})
+            if snapshot.execute("SELECT 1 FROM sqlite_master WHERE name='fixed_snapshots' AND type='table'").fetchone():
+                for row in snapshot.execute('SELECT * FROM fixed_snapshots'):
+                    add(row['snapshot_path'], {'kind': 'fixed_snapshot', 'plasmidId': row['plasmid_id'],
+                                               'snapshotUid': row['snapshot_uid'], 'name': row['file_name'],
+                                               'sha256': row['sha256'], 'size': row['file_size']})
         destination, temporary = server._temporary_archive_path(destination)
         manifest = {'format': 'PlasmoraRecovery', 'version': 1, 'complete': False,
                     'createdAt': datetime.now().isoformat(timespec='seconds'), 'reason': str(reason),

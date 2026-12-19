@@ -179,3 +179,40 @@ html[data-theme="corporate-clean"] :is(button, input, textarea, select):focus-vi
 html[data-theme="corporate-clean"] .button:active { transform: scale(.98); }
 html[data-theme="corporate-clean"] .button,
 html[data-theme="corporate-clean"] .theme-card { transition-duration: .15s; }
+
+/* Light theme (paper & corporate-clean) high-contrast adjustments for v0.11 badges & tools */
+:is(html[data-theme="paper"], html[data-theme="corporate-clean"]) .repo-popover { background: #ffffff; box-shadow: 0 12px 30px rgba(15, 23, 42, .14); }
+:is(html[data-theme="paper"], html[data-theme="corporate-clean"]) .topo-circular { color: #166534; background: #dcfce7; border-color: #86efac; }
+:is(html[data-theme="paper"], html[data-theme="corporate-clean"]) .topo-linear { color: #1e40af; background: #dbeafe; border-color: #93c5fd; }
+:is(html[data-theme="paper"], html[data-theme="corporate-clean"]) .topo-unknown { color: #92400e; background: #fef3c7; border-color: #fcd34d; }
+:is(html[data-theme="paper"], html[data-theme="corporate-clean"]) .status-snap { color: #5b21b6; background: #ede9fe; }
+:is(html[data-theme="paper"], html[data-theme="corporate-clean"]) .rel-exact { color: #166534; background: #dcfce7; border-color: #86efac; }
+:is(html[data-theme="paper"], html[data-theme="corporate-clean"]) .rel-seq { color: #1e40af; background: #dbeafe; border-color: #93c5fd; }
+:is(html[data-theme="paper"], html[data-theme="corporate-clean"]) .rel-shift,
+:is(html[data-theme="paper"], html[data-theme="corporate-clean"]) .rel-warn,
+:is(html[data-theme="paper"], html[data-theme="corporate-clean"]) .ver-chip.is-hist { color: #92400e; background: #fef3c7; border-color: #fcd34d; }
+:is(html[data-theme="paper"], html[data-theme="corporate-clean"]) .rel-rc { color: #5b21b6; background: #ede9fe; border-color: #c4b5fd; }
+:is(html[data-theme="paper"], html[data-theme="corporate-clean"]) .rel-danger { color: #991b1b; background: #fee2e2; border-color: #fca5a5; }
+:is(html[data-theme="paper"], html[data-theme="corporate-clean"]) .rel-similar { color: #115e59; background: #ccfbf1; border-color: #5eead4; }
+:is(html[data-theme="paper"], html[data-theme="corporate-clean"]) .diff-kind.kind-substitution,
+:is(html[data-theme="paper"], html[data-theme="corporate-clean"]) .diff-kind.kind-modified { color: #92400e; background: #fef3c7; }
+:is(html[data-theme="paper"], html[data-theme="corporate-clean"]) .diff-kind.kind-insertion,
+:is(html[data-theme="paper"], html[data-theme="corporate-clean"]) .diff-kind.kind-added { color: #166534; background: #dcfce7; }
+:is(html[data-theme="paper"], html[data-theme="corporate-clean"]) .diff-kind.kind-deletion,
+:is(html[data-theme="paper"], html[data-theme="corporate-clean"]) .diff-kind.kind-removed { color: #991b1b; background: #fee2e2; }
+:is(html[data-theme="paper"], html[data-theme="corporate-clean"]) .seq-ref { color: #b91c1c; font-weight: 600; }
+:is(html[data-theme="paper"], html[data-theme="corporate-clean"]) .seq-qry { color: #15803d; font-weight: 600; }
+:is(html[data-theme="paper"], html[data-theme="corporate-clean"]) .error-strip { color: #991b1b; background: #fee2e2; border-color: #f87171; }
+:is(html[data-theme="paper"], html[data-theme="corporate-clean"]) .stat-tile.is-danger strong { color: #b91c1c; }
+:is(html[data-theme="paper"], html[data-theme="corporate-clean"]) .note-status.status-draft { color: #b45309; }
+:is(html[data-theme="paper"], html[data-theme="corporate-clean"]) .note-status.status-saved { color: #15803d; }
+:is(html[data-theme="paper"], html[data-theme="corporate-clean"]) .note-status.status-error { color: #b91c1c; }
+:is(html[data-theme="paper"], html[data-theme="corporate-clean"]) .repo-status-btn.has-error { color: #991b1b; background: #fee2e2; border-color: #ef4444; }
+:is(html[data-theme="paper"], html[data-theme="corporate-clean"]) .side-ref { color: #1e40af; background: #dbeafe; }
+:is(html[data-theme="paper"], html[data-theme="corporate-clean"]) .seqsearch-textarea,
+:is(html[data-theme="paper"], html[data-theme="corporate-clean"]) .select-input { background: #f8fafc; color: #111827; border-color: #cbd5e1; }
+:is(html[data-theme="paper"], html[data-theme="corporate-clean"]) .map-feat-label { fill: #1e293b; }
+:is(html[data-theme="paper"], html[data-theme="corporate-clean"]) .map-linear-backbone { stroke: #64748b; }
+:is(html[data-theme="paper"], html[data-theme="corporate-clean"]) .plasmid-row.selected { background: #eff6ff; box-shadow: inset 2px 0 var(--theme-accent); }
+:is(html[data-theme="paper"], html[data-theme="corporate-clean"]) .plasmid-row:hover { background: #f1f5f9; }
+

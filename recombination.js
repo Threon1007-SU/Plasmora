@@ -80,4 +80,16 @@ async function openRecombinationPicker(eligible = state.plasmids, preselect = fa
   draw();
 }
 
-$('#bulk-recombination').onclick = () => openRecombinationPicker(sortedPlasmids(filtered()), true);
+function openRecombinationWithIds(ids) {
+  const idSet = new Set(ids || []);
+  const subset = state.plasmids.filter(p => idSet.has(p.id));
+  openRecombinationPicker(subset.length ? subset : sortedPlasmids(filtered()), true);
+}
+
+$('#bulk-recombination').onclick = () => {
+  if (state.selectedIds?.size) {
+    openRecombinationWithIds([...state.selectedIds]);
+  } else {
+    openRecombinationPicker(sortedPlasmids(filtered()), true);
+  }
+};

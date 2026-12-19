@@ -38,6 +38,16 @@ document.querySelector('#cancel-operation').onclick = async () => {
 };
 
 let syncingRepository = false;
+function setRepoStatusIndicator(hasError, message = '') {
+  const btn = document.querySelector('#repo-menu-toggle');
+  const dot = document.querySelector('#repo-status-dot');
+  const label = document.querySelector('#repo-status-label');
+  if (!btn || !dot || !label) return;
+  btn.classList?.toggle?.('has-error', Boolean(hasError));
+  dot.classList?.toggle?.('is-error', Boolean(hasError));
+  label.textContent = hasError ? (message || '同步异常') : (message || '本机已同步');
+}
+
 async function applyRepositoryUpdates(result, automatic = false) {
   if (result.updated.length) {
     for (const id of result.updated) {
@@ -54,7 +64,12 @@ async function applyRepositoryUpdates(result, automatic = false) {
     }
     toast(`${automatic ? '已自动同步' : '已同步'} ${result.updated.length} 个质粒的索引`);
   }
-  if (result.errors.length) toast(`${result.errors.length} 项无法同步，请查看日志或手动同步仓库`);
+  if (result.errors.length) {
+    setRepoStatusIndicator(true, `同步异常 (${result.errors.length})`);
+    toast(`${result.errors.length} 项无法同步，请查看日志或手动同步仓库`);
+  } else {
+    setRepoStatusIndicator(false, '本机已同步');
+  }
 }
 async function syncRepository(quiet = false) {
   if (syncingRepository || !window.pywebview?.api?.sync_repository) {
@@ -194,8 +209,12 @@ function confirmRestore(info) {
       }
       if (result.error) throw new Error(result.error);
       state.previews = {};
+      if (state.snapshotPreviews) state.snapshotPreviews = {};
+      state.activeSnapshotUid = null;
       resetHistoryState();
       state.noteDrafts = {};
+      if (state.noteStatus) state.noteStatus = {};
+      if (state.selectedIds?.clear) state.selectedIds.clear();
       state.selected = null;
       state.view = 'library';
       state.groupFilter = null;

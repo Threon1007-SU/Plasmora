@@ -11,6 +11,7 @@ import sqlite3
 import sys
 import tempfile
 import threading
+import time
 import xml.etree.ElementTree as ET
 import zipfile
 from collections import Counter
@@ -23,13 +24,15 @@ from urllib.parse import quote, unquote, urlparse
 from uuid import uuid4
 
 from recombination import LibraryCalculator, dispatch as recombination_dispatch
+import sequence_engine
+import sequence_service
 
 SOURCE_ROOT = Path(__file__).resolve().parent
 RESOURCE_ROOT = Path(getattr(sys, "_MEIPASS", SOURCE_ROOT))
 LOCAL_DATA = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local")) / "PlasmidLibrary"
 DB_PATH = LOCAL_DATA / "library.sqlite3"
 LOG_PATH = LOCAL_DATA / "logs" / "Plasmora.log"
-APP_VERSION = "0.10.4"
+APP_VERSION = "0.11.0"
 PROJECT_URL = "https://github.com/Threon1007-SU/Plasmora"
 SETTINGS_DIR = Path(os.environ.get("APPDATA", Path.home() / "AppData" / "Roaming")) / "PlasmidLibrary"
 SETTINGS_PATH = SETTINGS_DIR / "settings.json"
@@ -159,6 +162,10 @@ def _archive_plasmid(c, item_id, reason):
             raise ValueError("原件已在仓库外修改，请先同步后重试")
         import versions
         metadata['versions'] = versions.archive_history(c, item_id, folder)
+        if reason == "deleted":
+            metadata['fixed_snapshots'] = sequence_service.archive_entry_snapshots(
+                c, item_id, row["entry_uid"], folder
+            )
         with trash_db() as trash:
             entry_id = trash.execute(
                 "INSERT INTO trash_items(deleted_at,reason,metadata_json,trash_path) VALUES(?,?,?,?)",
@@ -170,6 +177,7 @@ def _archive_plasmid(c, item_id, reason):
         destination.unlink(missing_ok=True)
         import versions
         versions.clean_trash_history(metadata)
+        sequence_service.clean_trash_snapshots(metadata)
         raise
 
 
@@ -209,29 +217,43 @@ def restore_trash(entry_id):
                     raise ValueError("回收站文件校验失败")
                 old_id = metadata["id"]
                 reuse_id = not c.execute("SELECT 1 FROM library_plasmids WHERE id=?", (old_id,)).fetchone()
-                columns = "file_name,stored_name,storage_path,sha256,file_size,imported_at,note,favorite,last_viewed_at,file_mtime_ns,alignment_first_seen"
+                restored_uid = metadata.get("entry_uid") or ""
+                if not restored_uid or c.execute("SELECT 1 FROM library_plasmids WHERE entry_uid=?", (restored_uid,)).fetchone():
+                    restored_uid = uuid4().hex
+                columns = "file_name,stored_name,storage_path,sha256,file_size,imported_at,note,favorite,last_viewed_at,file_mtime_ns,alignment_first_seen,entry_uid"
                 values = (name, stored_name, str(target), digest, size, metadata["imported_at"],
                           metadata.get("note", ""), metadata.get("favorite", 0),
-                          metadata.get("last_viewed_at"), target.stat().st_mtime_ns, metadata.get("alignment_first_seen"))
+                          metadata.get("last_viewed_at"), target.stat().st_mtime_ns, metadata.get("alignment_first_seen"),
+                          restored_uid)
                 if reuse_id:
-                    item_id = c.execute(f"INSERT INTO library_plasmids(id,{columns}) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                    item_id = c.execute(f"INSERT INTO library_plasmids(id,{columns}) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
                                         (old_id, *values)).lastrowid
                 else:
-                    item_id = c.execute(f"INSERT INTO library_plasmids({columns}) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                    item_id = c.execute(f"INSERT INTO library_plasmids({columns}) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
                                         values).lastrowid
                 family_key = metadata.get('version_family_key')
                 if not family_key or c.execute('SELECT 1 FROM library_plasmids WHERE version_family_key=? AND id<>?', (family_key, item_id)).fetchone():
                     family_key = uuid4().hex
-                c.execute('UPDATE library_plasmids SET version_family_key=? WHERE id=?', (family_key, item_id))
+                entry_uid = restored_uid
+                c.execute(
+                    'UPDATE library_plasmids SET version_family_key=?,note_rev=?,topology_confirmed=?,topology_override=? WHERE id=?',
+                    (family_key, int(metadata.get('note_rev', 0) or 0),
+                     int(metadata.get('topology_confirmed', 1) if metadata.get('topology_confirmed') is not None else 1),
+                     metadata.get('topology_override'), item_id),
+                )
                 c.executemany("INSERT INTO plasmid_tags(plasmid_id,tag,tag_kind) VALUES(?,?,?)",
                               [(item_id, tag["tag"], tag["tag_kind"]) for tag in metadata["tags"]])
                 parsed = parse_dna(target)
                 save_primer_index(c, item_id, parsed)
+                sequence_service.save_sequence_index(c, item_id, parsed)
                 record_alignment_first_seen(c, item_id, parsed)
                 import versions
                 versions.restore_history(c, item_id, metadata.get('versions', []), target, history_created)
                 if not metadata.get('versions'):
                     versions.register_import(c, item_id)
+                sequence_service.restore_trashed_snapshots(
+                    c, item_id, entry_uid, metadata.get('fixed_snapshots', []), history_created
+                )
                 for group_name in metadata["groups"]:
                     group = c.execute("SELECT id FROM groups WHERE name=?", (group_name,)).fetchone()
                     group_id = group["id"] if group else c.execute(
@@ -247,6 +269,7 @@ def restore_trash(entry_id):
             trash.execute("DELETE FROM trash_items WHERE id=?", (entry_id,))
         source.unlink(missing_ok=True)
         versions.clean_trash_history(metadata)
+        sequence_service.clean_trash_snapshots(metadata)
         return {"id": item_id, "name": name}
 
 
@@ -261,7 +284,9 @@ def purge_trash(entry_id):
         if path.exists():
             path.unlink()
         import versions
-        versions.clean_trash_history(json.loads(entry['metadata_json']))
+        meta = json.loads(entry['metadata_json'])
+        versions.clean_trash_history(meta)
+        sequence_service.clean_trash_snapshots(meta)
         trash.execute("DELETE FROM trash_items WHERE id=?", (entry_id,))
 
 
@@ -271,6 +296,11 @@ def parse_dna(path: Path):
     after = path.stat()
     if (before.st_mtime_ns, before.st_size) != (after.st_mtime_ns, after.st_size):
         raise ValueError("文件仍在写入，请稍后重试")
+    digest = hashlib.sha256(raw).hexdigest()
+    cached = sequence_service.get_cached_parse(digest)
+    if cached is not None:
+        cached["file_mtime_ns"] = after.st_mtime_ns
+        return cached
     pos = 0
     feature_xml = None
     primer_xml = None
@@ -327,13 +357,14 @@ def parse_dna(path: Path):
                 "segments": segments,
                 "qualifiers": qualifiers,
             })
-    digest = hashlib.sha256(raw).hexdigest()
     tags = extract_tags(features)
     primers = parse_primers(primer_xml, len(sequence)) if primer_xml else []
     alignments = parse_alignments(alignment_xml) if alignment_xml else []
-    return {"sequence": sequence, "circular": circular, "features": features, "primers": primers,
-            "alignments": alignments, "alignmentFileDate": snapgene_modified_date(notes_xml) if alignments and notes_xml else None,
-            "sha256": digest, "tags": tags, "file_size": len(raw), "file_mtime_ns": after.st_mtime_ns}
+    result = {"sequence": sequence, "circular": circular, "features": features, "primers": primers,
+              "alignments": alignments, "alignmentFileDate": snapgene_modified_date(notes_xml) if alignments and notes_xml else None,
+              "sha256": digest, "tags": tags, "file_size": len(raw), "file_mtime_ns": after.st_mtime_ns}
+    sequence_service.put_cached_parse(digest, result)
+    return result
 
 
 def parse_alignments(xml):
@@ -572,6 +603,7 @@ def init_db():
         init_alignment_tracking(c)
         import versions
         versions.init_schema(c)
+        sequence_service.init_schema(c, DB_PATH, LOCAL_DATA)
         if c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='aliases'").fetchone():
             for row in c.execute("SELECT canonical,alias FROM aliases").fetchall():
                 if str(row["canonical"]).strip().casefold() != str(row["alias"]).strip().casefold():
@@ -702,7 +734,8 @@ def inspect_import_conflict(source_path):
         return None
     return {"incoming": {"name": source.name, "size": parsed["file_size"], "sha256": parsed["sha256"]},
             "existing": [{"id": row["id"], "name": row["file_name"], "size": row["file_size"],
-                          "sha256": row["sha256"], "importedAt": row["imported_at"]} for row in rows]}
+                          "sha256": row["sha256"], "importedAt": row["imported_at"]} for row in rows],
+            "sequenceMatches": sequence_service.inspect_sequence_matches(parsed, source.name)}
 
 
 def _numbered_import_name(c, name):
@@ -753,6 +786,7 @@ def _replace_imported_plasmid(source, parsed, existing, group_id):
             c.executemany("INSERT OR IGNORE INTO plasmid_tags(plasmid_id,tag,tag_kind) VALUES(?,?,?)",
                           [(existing["id"], tag["tag"], tag["kind"]) for tag in parsed["tags"]])
             save_primer_index(c, existing["id"], parsed)
+            sequence_service.save_sequence_index(c, existing["id"], parsed)
             record_alignment_first_seen(c, existing["id"], parsed)
             grouped = c.execute("INSERT OR IGNORE INTO plasmid_groups(plasmid_id,group_id) VALUES(?,?)",
                                 (existing["id"], group_id)).rowcount if group_id is not None else 0
@@ -816,18 +850,20 @@ def import_one(source_path, group_id=None, on_conflict="copy", existing_id=None)
                     if created:
                         target.unlink(missing_ok=True)
                     return {"id": duplicate["id"], "name": duplicate["file_name"], "duplicate": True, "grouped": grouped}
-                cur = c.execute("INSERT INTO library_plasmids(file_name,stored_name,storage_path,sha256,file_size,imported_at,file_mtime_ns) VALUES(?,?,?,?,?,?,?)",
+                cur = c.execute("INSERT INTO library_plasmids(file_name,stored_name,storage_path,sha256,file_size,imported_at,file_mtime_ns,entry_uid) VALUES(?,?,?,?,?,?,?,?)",
                                 (name, stored_name, str(target), parsed["sha256"], parsed["file_size"],
-                                 datetime.now().isoformat(timespec="seconds"), target.stat().st_mtime_ns))
+                                 datetime.now().isoformat(timespec="seconds"), target.stat().st_mtime_ns, uuid4().hex))
                 item_id = cur.lastrowid
                 c.executemany("INSERT OR IGNORE INTO plasmid_tags(plasmid_id,tag,tag_kind) VALUES(?,?,?)",
                               [(item_id, t["tag"], t["kind"]) for t in parsed["tags"]])
                 save_primer_index(c, item_id, parsed)
+                sequence_service.save_sequence_index(c, item_id, parsed)
                 record_alignment_first_seen(c, item_id, parsed)
                 import versions
                 versions.register_import(c, item_id)
                 grouped = c.execute("INSERT INTO plasmid_groups(plasmid_id,group_id) VALUES(?,?)", (item_id, group_id)).rowcount if group_id is not None else 0
-            return {"id": item_id, "name": name, "duplicate": False, "grouped": grouped}
+            seq_matches = sequence_service.inspect_sequence_matches(parsed, name, exclude_id=item_id)
+            return {"id": item_id, "name": name, "duplicate": False, "grouped": grouped, "sequenceMatches": seq_matches}
         except Exception:
             if created:
                 target.unlink(missing_ok=True)
@@ -851,7 +887,23 @@ def import_files(paths, group_id=None):
 
 def get_plasmids():
     with db() as c:
-        rows = c.execute("SELECT id,file_name,stored_name,sha256,file_size,imported_at,note,favorite,last_viewed_at,primer_indexed FROM library_plasmids ORDER BY file_name COLLATE NOCASE").fetchall()
+        rows = c.execute(
+            """
+            SELECT p.id, p.entry_uid, p.file_name, p.stored_name, p.sha256, p.file_size,
+                   p.imported_at, p.note, p.note_rev, p.favorite, p.last_viewed_at,
+                   p.primer_indexed, p.alignment_first_seen, p.topology_confirmed,
+                   s.seq_length, s.circular, s.has_ambiguous, s.canonical_seq_hash, s.status AS seq_status
+            FROM library_plasmids p
+            LEFT JOIN plasmid_sequence_index s ON s.plasmid_id = p.id
+            ORDER BY p.file_name COLLATE NOCASE
+            """
+        ).fetchall()
+        latest_modified = {}
+        for r in c.execute("SELECT plasmid_id, MAX(modified_at) AS latest_mod FROM plasmid_versions GROUP BY plasmid_id"):
+            latest_modified[r["plasmid_id"]] = r["latest_mod"]
+        snapshot_counts = {}
+        for r in c.execute("SELECT plasmid_id, COUNT(*) AS cnt FROM fixed_snapshots WHERE plasmid_id IS NOT NULL GROUP BY plasmid_id"):
+            snapshot_counts[r["plasmid_id"]] = r["cnt"]
         primer_names = {}
         for r in c.execute("SELECT plasmid_id,name FROM plasmid_primer_names ORDER BY name COLLATE NOCASE"):
             primer_names.setdefault(r["plasmid_id"], []).append(r["name"])
@@ -861,16 +913,31 @@ def get_plasmids():
         groups = {}
         for r in c.execute("SELECT pg.plasmid_id,g.id,g.name FROM plasmid_groups pg JOIN groups g ON g.id=pg.group_id ORDER BY g.name COLLATE NOCASE"):
             groups.setdefault(r["plasmid_id"], []).append((r["id"], r["name"]))
-        return [{
-            "id": r["id"], "name": r["file_name"], "storedName": r["stored_name"],
-            "size": r["file_size"], "sha256": r["sha256"], "importedAt": r["imported_at"],
-            "note": r["note"],
-            "favorite": bool(r["favorite"]), "lastViewedAt": r["last_viewed_at"],
-            "tags": tags.get(r["id"], []),
-            "primerNames": primer_names.get(r["id"], []), "primerIndexed": bool(r["primer_indexed"]),
-            "groups": [g[1] for g in groups.get(r["id"], [])],
-            "groupIds": [g[0] for g in groups.get(r["id"], [])],
-        } for r in rows]
+        result = []
+        for r in rows:
+            align_raw = r["alignment_first_seen"]
+            has_alignments = bool(align_raw and align_raw != "{}" and align_raw != "null")
+            seq_ok = r["seq_status"] == "ok"
+            result.append({
+                "id": r["id"], "entryUid": r["entry_uid"], "name": r["file_name"], "storedName": r["stored_name"],
+                "size": r["file_size"], "sha256": r["sha256"], "importedAt": r["imported_at"],
+                "modifiedAt": latest_modified.get(r["id"]) or r["imported_at"],
+                "note": r["note"], "noteRev": int(r["note_rev"] or 0),
+                "favorite": bool(r["favorite"]), "lastViewedAt": r["last_viewed_at"],
+                "tags": tags.get(r["id"], []),
+                "primerNames": primer_names.get(r["id"], []), "primerIndexed": bool(r["primer_indexed"]),
+                "groups": [g[1] for g in groups.get(r["id"], [])],
+                "groupIds": [g[0] for g in groups.get(r["id"], [])],
+                "seqLength": int(r["seq_length"]) if seq_ok and r["seq_length"] else None,
+                "circular": bool(r["circular"]) if seq_ok else None,
+                "topologyConfirmed": bool(r["topology_confirmed"]),
+                "hasAmbiguous": bool(r["has_ambiguous"]) if seq_ok else False,
+                "canonicalSeqHash": r["canonical_seq_hash"] if seq_ok else None,
+                "seqIndexStatus": r["seq_status"] or "pending",
+                "hasAlignments": has_alignments,
+                "snapshotCount": snapshot_counts.get(r["id"], 0),
+            })
+        return result
 
 
 def check_plasmid_content_conflict(c, item_id, name, digest):
@@ -886,14 +953,24 @@ def index_plasmid_content(c, item_id, parsed, mtime_ns):
     c.executemany("INSERT OR IGNORE INTO plasmid_tags(plasmid_id,tag,tag_kind) VALUES(?,?,?)",
                   [(item_id, tag["tag"], tag["kind"]) for tag in parsed["tags"]])
     save_primer_index(c, item_id, parsed)
+    sequence_service.save_sequence_index(c, item_id, parsed)
     record_alignment_first_seen(c, item_id, parsed)
 
 
 def sync_plasmid(item_id, parsed=None):
     with LOCK:
         with db() as c:
-            row = c.execute("SELECT id,file_name,storage_path,sha256,file_size,file_mtime_ns,primer_indexed,alignment_first_seen IS NULL AS alignment_pending FROM library_plasmids WHERE id=?",
-                            (item_id,)).fetchone()
+            row = c.execute(
+                """
+                SELECT p.id, p.file_name, p.storage_path, p.sha256, p.file_size, p.file_mtime_ns,
+                       p.primer_indexed, p.alignment_first_seen IS NULL AS alignment_pending,
+                       (s.plasmid_id IS NULL OR s.status <> 'ok' OR s.sha256 <> p.sha256 OR s.parser_version <> ?) AS seq_pending
+                FROM library_plasmids p
+                LEFT JOIN plasmid_sequence_index s ON s.plasmid_id = p.id
+                WHERE p.id=?
+                """,
+                (sequence_engine.PARSER_VERSION, item_id),
+            ).fetchone()
         if not row:
             raise FileNotFoundError("仓库中已没有这条质粒记录")
         path = Path(row["storage_path"])
@@ -917,9 +994,11 @@ def sync_plasmid(item_id, parsed=None):
                           (stat.st_mtime_ns, item_id))
                 if not row["primer_indexed"]:
                     save_primer_index(c, item_id, parsed)
+                if row["seq_pending"]:
+                    sequence_service.save_sequence_index(c, item_id, parsed)
                 if row["alignment_pending"]:
                     record_alignment_first_seen(c, item_id, parsed)
-        return parsed, changed or not row["primer_indexed"]
+        return parsed, changed or not row["primer_indexed"] or bool(row["seq_pending"])
 
 
 def sync_plasmid_if_changed(item_id):
@@ -993,14 +1072,36 @@ def rename_plasmid(item_id, name):
     return name
 
 
-def update_plasmid_note(item_id, note):
+def update_plasmid_note_versioned(item_id, note, expected_rev=None):
     if not isinstance(note, str) or len(note) > 10000:
         raise ValueError("备注不能超过 10000 个字符")
+    if expected_rev is not None and (type(expected_rev) is not int or expected_rev < 0):
+        raise ValueError("无效的备注修订号")
     with LOCK, db() as c:
-        cur = c.execute("UPDATE library_plasmids SET note=? WHERE id=?", (note, item_id))
-        if not cur.rowcount:
+        row = c.execute("SELECT note, note_rev FROM library_plasmids WHERE id=?", (item_id,)).fetchone()
+        if not row:
             raise FileNotFoundError("仓库中已没有这条质粒记录")
-    return note
+        current_rev = int(row["note_rev"] or 0)
+        if expected_rev is not None and current_rev != expected_rev:
+            raise sequence_service.StructuredApiError(
+                "备注已被其他操作更新，请核对差异后再保存",
+                code="NOTE_CONFLICT",
+                status=409,
+                details={
+                    "itemId": item_id,
+                    "expectedRev": expected_rev,
+                    "currentRev": current_rev,
+                    "currentNote": row["note"],
+                },
+            )
+        new_rev = current_rev + 1
+        c.execute("UPDATE library_plasmids SET note=?, note_rev=? WHERE id=?", (note, new_rev, item_id))
+    return note, new_rev
+
+
+def update_plasmid_note(item_id, note, expected_rev=None):
+    saved_note, _ = update_plasmid_note_versioned(item_id, note, expected_rev=expected_rev)
+    return saved_note
 
 
 def set_plasmid_groups(item_id, group_ids):
@@ -1044,7 +1145,7 @@ def delete_plasmid(item_id):
         if has_history:
             versions.sync_family(item_id)
         with db() as c:
-            row = c.execute("SELECT storage_path FROM library_plasmids WHERE id=?", (item_id,)).fetchone()
+            row = c.execute("SELECT storage_path, entry_uid FROM library_plasmids WHERE id=?", (item_id,)).fetchone()
         if not row:
             raise FileNotFoundError("仓库中已没有这条质粒记录")
         path = Path(row["storage_path"])
@@ -1054,10 +1155,11 @@ def delete_plasmid(item_id):
         with db() as c:
             history_paths = versions.version_paths(c, item_id)
             trash_id, _ = _archive_plasmid(c, item_id, "deleted")
+            snap_paths = sequence_service.delete_entry_snapshots_from_db(c, item_id, row["entry_uid"])
             c.execute("DELETE FROM library_plasmids WHERE id=?", (item_id,))
         try:
             path.unlink(missing_ok=True)
-            for history_path in history_paths:
+            for history_path in history_paths | snap_paths:
                 if STORAGE_ROOT.resolve() in history_path.resolve().parents:
                     history_path.unlink(missing_ok=True)
         except OSError:
@@ -1066,17 +1168,49 @@ def delete_plasmid(item_id):
 
 
 def preview_plasmid(item_id):
+    t_total = time.perf_counter()
+    with db() as c:
+        pre_row = c.execute("SELECT file_name, storage_path, entry_uid, note_rev, topology_confirmed, topology_override FROM library_plasmids WHERE id=?", (item_id,)).fetchone()
+    if not pre_row:
+        raise FileNotFoundError("仓库中已没有这条质粒记录")
+    pre_path = Path(pre_row["storage_path"])
+    candidate = None
+    t_parse = time.perf_counter()
+    if pre_path.is_file():
+        try:
+            candidate = parse_dna(pre_path)
+        except (OSError, ValueError, ET.ParseError):
+            candidate = None
+    parse_ms = round((time.perf_counter() - t_parse) * 1000, 2)
+    t_lock = time.perf_counter()
     with LOCK:
+        lock_wait_ms = round((time.perf_counter() - t_lock) * 1000, 2)
         with db() as c:
-            row = c.execute("SELECT file_name FROM library_plasmids WHERE id=?", (item_id,)).fetchone()
+            row = c.execute("SELECT file_name, storage_path, entry_uid, note_rev, topology_confirmed, topology_override FROM library_plasmids WHERE id=?", (item_id,)).fetchone()
         if not row:
             raise FileNotFoundError("仓库中已没有这条质粒记录")
-        parsed, changed = sync_plasmid(item_id)
+        cur_path = Path(row["storage_path"])
+        use_candidate = None
+        if candidate is not None and cur_path == pre_path and cur_path.is_file():
+            try:
+                st = cur_path.stat()
+                if st.st_size == candidate["file_size"] and st.st_mtime_ns == candidate["file_mtime_ns"]:
+                    use_candidate = candidate
+            except OSError:
+                use_candidate = None
+        parsed, changed = sync_plasmid(item_id, parsed=use_candidate)
         with db() as c:
             alignments = preview_alignments(c, item_id, parsed)
-    return {"id": item_id, "name": row["file_name"], "length": len(parsed["sequence"]),
-            "circular": parsed["circular"], "features": parsed["features"], "primers": parsed["primers"],
-            "alignments": alignments, "alignmentFileDate": parsed["alignmentFileDate"], "metadataChanged": changed}
+            snapshots = sequence_service.list_fixed_snapshots(plasmid_id=item_id)
+    effective_circular = parsed["circular"] if row["topology_override"] is None else bool(row["topology_override"])
+    total_ms = round((time.perf_counter() - t_total) * 1000, 2)
+    LOGGER.debug("preview_plasmid id=%s parse_ms=%.2f lock_wait_ms=%.2f total_ms=%.2f", item_id, parse_ms, lock_wait_ms, total_ms)
+    return {"id": item_id, "entryUid": row["entry_uid"], "name": row["file_name"], "length": len(parsed["sequence"]),
+            "circular": effective_circular, "topologyConfirmed": bool(row["topology_confirmed"]),
+            "features": parsed["features"], "primers": parsed["primers"],
+            "alignments": alignments, "alignmentFileDate": parsed["alignmentFileDate"],
+            "sha256": parsed["sha256"], "noteRev": int(row["note_rev"] or 0),
+            "snapshots": snapshots, "metadataChanged": changed}
 
 
 def _copy_with_hash(source, destination=None):
@@ -1145,6 +1279,7 @@ def backup_library(destination, progress=None, cancel=None):
                 with closing(sqlite3.connect(snapshot_path)) as snapshot:
                     snapshot.row_factory = sqlite3.Row
                     versions.backup_history(snapshot, archive, manifest, progress, cancel)
+                    sequence_service.backup_snapshots(snapshot, archive, manifest, progress, cancel)
                 archive.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2))
             check_cancel(cancel)
             os.replace(temporary, destination)
@@ -1179,6 +1314,13 @@ def _verify_backup_archive(path, work, extract_files=False, progress=None, cance
             if not isinstance(item, dict) or type(item.get('id')) is not int or item['id'] <= 0 or type(item.get('size')) is not int or item['size'] < 0 or not isinstance(item.get('sha256'), str):
                 raise ValueError('备份副本清单无效')
             expected.add(f"versions/{item['id']}.dna")
+        snapshot_files = manifest.get('snapshots', [])
+        if not isinstance(snapshot_files, list):
+            raise ValueError('备份固定快照清单无效')
+        for item in snapshot_files:
+            if not isinstance(item, dict) or type(item.get('id')) is not int or item['id'] <= 0 or type(item.get('size')) is not int or item['size'] < 0 or not isinstance(item.get('sha256'), str):
+                raise ValueError('备份固定快照清单无效')
+            expected.add(f"snapshots/{item['id']}.dna")
         names = archive.namelist()
         if len(names) != len(expected) or set(names) != expected:
             raise ValueError("备份内容与清单不一致")
@@ -1199,6 +1341,7 @@ def _verify_backup_archive(path, work, extract_files=False, progress=None, cance
                     raise ValueError("备份数据库缺少仓库表")
                 import versions
                 versions.verify_history(snapshot, archive, manifest, work, extract_files, cancel)
+                sequence_service.verify_snapshots(snapshot, archive, manifest, work, extract_files, cancel)
         except sqlite3.Error as exc:
             raise ValueError(f"备份数据库无法读取：{exc}") from exc
         by_id = {item["id"]: item for item in files}
@@ -1247,7 +1390,7 @@ def restore_backup(path, progress=None, cancel=None):
         with db() as c:
             old_paths = [Path(row["storage_path"]) for row in c.execute("SELECT storage_path FROM library_plasmids")]
             import versions
-            old_paths = list(set(old_paths) | versions.version_paths(c))
+            old_paths = list(set(old_paths) | versions.version_paths(c) | sequence_service.snapshot_paths(c))
         rollback_path = None
         protection = {'incomplete': False}
         if old_paths:
@@ -1291,6 +1434,7 @@ def restore_backup(path, progress=None, cancel=None):
                 init_primer_index(restored)
                 init_alignment_tracking(restored)
                 versions.restore_backup_history(restored, work, head_map, created_paths)
+                sequence_service.restore_backup_snapshots(restored, work, created_paths)
                 restored.commit()
                 if restored.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
                     raise ValueError("恢复后的数据库完整性检查失败")
@@ -1325,7 +1469,7 @@ def export_one_plasmid(item_id, destination):
             raise FileNotFoundError("仓库中已没有这条质粒记录")
         import versions
         paths = {Path(item['storage_path']) for item in c.execute('SELECT storage_path FROM library_plasmids')}
-        paths |= versions.version_paths(c)
+        paths |= versions.version_paths(c) | sequence_service.snapshot_paths(c)
         managed_paths = {os.path.normcase(str(path.resolve())) for path in paths}
         if os.path.normcase(str(destination.resolve())) in managed_paths:
             raise ValueError("不能覆盖仓库中受管理的质粒文件")
@@ -1422,7 +1566,7 @@ def recover_storage_migration():
         with db() as c:
             referenced = {Path(row[0]).resolve() for row in c.execute("SELECT storage_path FROM library_plasmids")}
             import versions
-            referenced |= {path.resolve() for path in versions.version_paths(c)}
+            referenced |= {path.resolve() for path in versions.version_paths(c) | sequence_service.snapshot_paths(c)}
         for name in data.get("created", []):
             path = Path(name).resolve()
             if target_root in path.parents and path not in referenced:
@@ -1444,7 +1588,8 @@ def set_storage_directory(path, progress=None, cancel=None):
         with db() as c:
             items = c.execute("SELECT id,stored_name,storage_path,sha256,file_size FROM library_plasmids ORDER BY id").fetchall()
             history_size = c.execute('SELECT COALESCE(SUM(file_size),0)*2 FROM plasmid_versions').fetchone()[0]
-        required = sum(item["file_size"] for item in items) + history_size + 16 * 1024 * 1024
+            snapshot_size = c.execute('SELECT COALESCE(SUM(file_size),0) FROM fixed_snapshots').fetchone()[0]
+        required = sum(item["file_size"] for item in items) + history_size + snapshot_size + 16 * 1024 * 1024
         if items and shutil.disk_usage(target_dir).free < required:
             raise OSError("目标磁盘空间不足，无法安全迁移整个仓库")
         moved_rows, created_paths = [], []
@@ -1481,11 +1626,13 @@ def set_storage_directory(path, progress=None, cancel=None):
             import versions
             with db() as c:
                 history_changes, history_old = versions.stage_migration(c, target_dir, moved_rows, created_paths, journal, progress, cancel)
+                snap_changes, snap_old = sequence_service.stage_snapshot_migration(c, target_dir, created_paths, journal, progress, cancel)
             check_cancel(cancel)
             with db() as c:
                 c.executemany("UPDATE library_plasmids SET storage_path=?,stored_name=? WHERE id=?",
                               [(new_path, name, item_id) for new_path, name, item_id, _ in moved_rows])
                 c.executemany('UPDATE plasmid_versions SET path=?,snapshot_path=?,file_mtime_ns=? WHERE id=?', history_changes)
+                c.executemany('UPDATE fixed_snapshots SET snapshot_path=? WHERE id=?', snap_changes)
                 c.execute("INSERT INTO app_settings(key,value) VALUES('storage_dir',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (str(target_dir),))
             STORAGE_ROOT = target_dir
         except Exception:
@@ -1494,7 +1641,7 @@ def set_storage_directory(path, progress=None, cancel=None):
             (LOCAL_DATA / "storage-migration.json").unlink(missing_ok=True)
             raise
         # Remove only managed copies still inside the old storage directory.
-        for old_path in {row[3] for row in moved_rows} | history_old:
+        for old_path in {row[3] for row in moved_rows} | history_old | snap_old:
             try:
                 if old_dir in old_path.resolve().parents:
                     old_path.unlink(missing_ok=True)
@@ -1561,7 +1708,8 @@ class Handler(SimpleHTTPRequestHandler):
                       '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8',
                       '.css': 'text/css; charset=utf-8', '.png': 'image/png'}
     STATIC_ROUTES = frozenset({
-        '/', '/index.html', '/app.js', '/enhancements.js', '/history.js', '/recombination.js',
+        '/', '/index.html', '/app.js', '/map_renderer.js', '/sequence_tools.js',
+        '/enhancements.js', '/history.js', '/recombination.js',
         '/recombination/index.html', '/recombination/app.js', '/recombination/styles.css',
         '/recombination/integration.css', '/styles.css', '/compat.css', '/themes.css', '/app-icon.png',
     })
@@ -1659,6 +1807,32 @@ class Handler(SimpleHTTPRequestHandler):
             self.send_json([dict(r) for r in rows])
         elif route == "/api/synonym-clusters":
             self.send_json(get_synonym_clusters())
+        elif route == "/api/sequence/index-status":
+            self.send_json(sequence_service.get_index_status())
+        elif route == "/api/sequence/dedup":
+            try:
+                query_str = urlparse(self.path).query
+                include_similar = "similar=0" not in query_str
+                ensure_idx = "ensure=1" in query_str
+                self.send_json(sequence_service.build_dedup_report(ensure_indexed=ensure_idx, include_similar=include_similar))
+            except sequence_service.StructuredApiError as exc:
+                self.send_json(exc.to_payload(), exc.status)
+            except Exception as exc:
+                self.send_json({"error": str(exc)}, 400)
+        elif re.fullmatch(r"/api/plasmids/\d+/snapshots", route):
+            try:
+                item_id = int(route.split("/")[3])
+                self.send_json({"snapshots": sequence_service.list_fixed_snapshots(plasmid_id=item_id)})
+            except Exception as exc:
+                self.send_json({"error": str(exc)}, 400)
+        elif re.fullmatch(r"/api/snapshots/[0-9a-fA-F]+/preview", route):
+            try:
+                uid = route.split("/")[3]
+                self.send_json(sequence_service.preview_fixed_snapshot(uid))
+            except FileNotFoundError as exc:
+                self.send_json({"error": str(exc)}, 404)
+            except Exception as exc:
+                self.send_json({"error": str(exc)}, 400)
         elif route.startswith("/api/plasmids/") and route.endswith("/preview"):
             try:
                 item_id = int(route.split("/")[3])
@@ -1761,8 +1935,66 @@ class Handler(SimpleHTTPRequestHandler):
                 with LOCK, db() as c:
                     cluster_id = save_synonym_cluster(c, data.get("terms"))
                 self.send_json({"ok": True, "id": cluster_id})
+            elif route == "/api/sequence/reindex":
+                only_pending = bool(data.get("onlyPending", False))
+                only_failed = bool(data.get("onlyFailed", False))
+                if data.get("sync"):
+                    self.send_json(sequence_service.rebuild_sequence_index(only_pending=only_pending, only_failed=only_failed))
+                else:
+                    job = sequence_service.INDEX_JOBS.start(only_pending=only_pending, only_failed=only_failed)
+                    self.send_json({"ok": True, "job": job})
+            elif route == "/api/sequence/reindex/cancel":
+                self.send_json({"ok": True, "job": sequence_service.INDEX_JOBS.cancel()})
+            elif route == "/api/compare":
+                cds_idx = data.get("cdsIndex")
+                if cds_idx is not None:
+                    cds_idx = int(cds_idx)
+                genetic_code = int(data.get("geneticCode", 1))
+                self.send_json(sequence_service.compare_targets(data.get("ref"), data.get("query"), cds_index=cds_idx, genetic_code=genetic_code))
+            elif route == "/api/compare/export":
+                cds_idx = data.get("cdsIndex")
+                if cds_idx is not None:
+                    cds_idx = int(cds_idx)
+                genetic_code = int(data.get("geneticCode", 1))
+                diff_res = sequence_service.compare_targets(data.get("ref"), data.get("query"), cds_index=cds_idx, genetic_code=genetic_code)
+                payload = sequence_engine.format_diff_csv(diff_res)
+                self.send_response(200)
+                self.send_header("Content-Type", "text/csv; charset=utf-8")
+                self.send_header("Content-Disposition", "attachment; filename*=UTF-8''" + quote("Plasmora-差异比较报告.csv"))
+                self.send_header("Content-Length", str(len(payload)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(payload)
+            elif route == "/api/search/sequence":
+                mode = str(data.get("mode", "dna")).lower()
+                query_text = data.get("query", "")
+                include_history = bool(data.get("includeHistory", False))
+                include_six_frame = bool(data.get("includeSixFrame", False))
+                genetic_code = int(data.get("geneticCode", 1))
+                self.send_json(sequence_service.search_library_sequences(
+                    mode, query_text, include_history=include_history,
+                    include_six_frame=include_six_frame, genetic_code=genetic_code,
+                ))
+            elif re.fullmatch(r"/api/plasmids/\d+/snapshots", route):
+                item_id = int(route.split("/")[3])
+                ver_id = data.get("versionId")
+                if ver_id is not None:
+                    ver_id = int(ver_id)
+                snap = sequence_service.create_fixed_snapshot(
+                    item_id, version_id=ver_id,
+                    label=data.get("label", ""), reason=data.get("reason", ""),
+                    ref_type=data.get("refType"), ref_id=data.get("refId"), ref_label=data.get("refLabel", ""),
+                )
+                self.send_json({"ok": True, "snapshot": snap})
+            elif re.fullmatch(r"/api/snapshots/[0-9a-fA-F]+/references", route):
+                uid = route.split("/")[3]
+                self.send_json(sequence_service.add_snapshot_reference(
+                    uid, data.get("refType", ""), data.get("refId", ""), data.get("label", "")
+                ))
             else:
                 self.send_error(404)
+        except sequence_service.StructuredApiError as exc:
+            self.send_json(exc.to_payload(), exc.status)
         except FileNotFoundError as exc:
             self.send_json({'error': str(exc)}, 404)
         except sqlite3.IntegrityError:
@@ -1791,8 +2023,14 @@ class Handler(SimpleHTTPRequestHandler):
         try:
             data = self.body()
             if re.fullmatch(r"/api/plasmids/\d+/note", route):
-                note = update_plasmid_note(int(route.split("/")[3]), data.get("note"))
-                self.send_json({"ok": True, "note": note})
+                expected_rev = data.get("expectedRev")
+                note, note_rev = update_plasmid_note_versioned(int(route.split("/")[3]), data.get("note"), expected_rev=expected_rev)
+                self.send_json({"ok": True, "note": note, "noteRev": note_rev})
+            elif re.fullmatch(r"/api/plasmids/\d+/topology", route):
+                item_id = int(route.split("/")[3])
+                confirmed = data.get("confirmed", True)
+                circular = data.get("circular")
+                self.send_json(sequence_service.set_topology_confirmation(item_id, confirmed, circular=circular))
             elif re.fullmatch(r"/api/plasmids/\d+/favorite", route):
                 favorite = set_plasmid_favorite(int(route.split("/")[3]), data.get("favorite"))
                 self.send_json({"ok": True, "favorite": favorite})
@@ -1815,6 +2053,8 @@ class Handler(SimpleHTTPRequestHandler):
                 self.send_json({"ok": True, "id": cluster_id})
             else:
                 self.send_error(404)
+        except sequence_service.StructuredApiError as exc:
+            self.send_json(exc.to_payload(), exc.status)
         except FileNotFoundError as exc:
             self.send_json({"error": str(exc)}, 404)
         except sqlite3.IntegrityError:
@@ -1829,6 +2069,9 @@ class Handler(SimpleHTTPRequestHandler):
                 import versions
                 parts = route.split('/')
                 self.send_json(versions.delete_version(int(parts[3]), int(parts[5])))
+            elif re.fullmatch(r"/api/snapshots/[0-9a-fA-F]+", route):
+                uid = route.rsplit("/", 1)[1]
+                self.send_json(sequence_service.delete_fixed_snapshot(uid))
             elif re.fullmatch(r"/api/plasmids/\d+", route):
                 self.send_json({"ok": True, **delete_plasmid(int(route.rsplit("/", 1)[1]))})
             elif re.fullmatch(r"/api/trash/\d+", route):
@@ -1853,6 +2096,8 @@ class Handler(SimpleHTTPRequestHandler):
                 self.send_json({"ok": True})
             else:
                 self.send_error(404)
+        except sequence_service.StructuredApiError as exc:
+            self.send_json(exc.to_payload(), exc.status)
         except FileNotFoundError as exc:
             self.send_json({"error": str(exc)}, 404)
         except Exception as exc:

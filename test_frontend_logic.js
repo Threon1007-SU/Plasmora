@@ -370,3 +370,82 @@ async function verifyHistoryCacheAndRecovery(){
 verifyHistoryCacheAndRecovery().catch(error=>{console.error(error);process.exitCode=1});
 
 require('./test_recombination_frontend.js');
+
+// v0.11 U1 Map Renderer & U5 Batch Selection Tests
+const mapApi = require('./map_renderer.js');
+const linearPlasmid = {
+  length: 6000,
+  circular: false,
+  features: [
+    { name: 'Promoter-1', type: 'promoter', direction: 1, segments: [[100, 400]] },
+    { name: 'ORF-Rev', type: 'CDS', direction: 2, segments: [[1200, 3200]] },
+  ],
+};
+const linearHtml = mapApi.renderEnhancedMap(linearPlasmid);
+assert.match(linearHtml, /map-svg-linear/, 'Linear sequence must render linear SVG');
+assert.match(linearHtml, /map-linear-backbone/, 'Linear sequence must draw a straight backbone line');
+assert.doesNotMatch(linearHtml, /<circle class="map-ring"/, 'Linear sequence must NOT be drawn as a closed circle');
+assert.match(linearHtml, /1 bp/);
+assert.match(linearHtml, /6,000 bp/);
+assert.match(linearHtml, /LINEAR/);
+
+const circular120 = {
+  length: 12000,
+  circular: true,
+  features: Array.from({ length: 120 }, (_, idx) => ({
+    name: `Feat-${idx + 1}`,
+    type: idx % 2 === 0 ? 'CDS' : 'promoter',
+    direction: idx % 2 === 0 ? 1 : 2,
+    segments: idx === 100 ? [[11800, 200]] : [[idx * 90 + 1, idx * 90 + 60]],
+  })),
+};
+const cappedHtml = mapApi.renderEnhancedMap(circular120);
+assert.match(cappedHtml, /data-drawn-segments="100"/);
+assert.match(cappedHtml, /data-total-segments="120"/);
+assert.match(cappedHtml, /查看全部 \(120\)/);
+const searched101Html = mapApi.renderEnhancedMap(circular120, {
+  featureQuery: 'Feat-101',
+  matchedFeatureIndices: new Set([100]),
+  activeFeature: 100,
+});
+assert.match(searched101Html, /data-feature="100"/, '101st feature must be drawn when searched/selected');
+assert.match(searched101Html, /data-wraps-origin="true"/, 'Cross-origin segment on 101st feature must be marked');
+assert.match(searched101Html, /is-active/);
+const expandedHtml = mapApi.renderEnhancedMap(circular120, { showAll: true });
+assert.match(expandedHtml, /data-drawn-segments="120"/);
+assert.match(expandedHtml, /收起至前 100 段/);
+
+const emptyLinear = mapApi.renderEnhancedMap({ length: 4500, circular: false, features: [] });
+assert.match(emptyLinear, /4,500 bp/);
+assert.match(emptyLinear, /LINEAR/);
+assert.match(emptyLinear, /无 Feature 注释/);
+
+const highlightLinear = mapApi.renderEnhancedMap(linearPlasmid, {
+  highlightRange: { start: 1500, end: 1520, label: '差异 #1' },
+});
+assert.match(highlightLinear, /map-highlight-band/);
+assert.match(highlightLinear, /差异 #1/);
+
+// U5 Batch Selection visibility stats across filters
+const u5Scope = { Intl };
+vm.runInNewContext(`${source.slice(0, boundary)}\nglobalThis.u5Hooks={state,getBatchSelectionStats,filtered};`, u5Scope);
+const { state: u5State, getBatchSelectionStats, filtered: u5Filtered } = u5Scope.u5Hooks;
+u5State.plasmids = [
+  { id: 1, name: 'Alpha-1.dna', tags: [], note: '', groupIds: [], importedAt: '2026-12-01', size: 10 },
+  { id: 2, name: 'Alpha-2.dna', tags: [], note: '', groupIds: [], importedAt: '2026-12-01', size: 10 },
+  { id: 3, name: 'Beta-1.dna', tags: [], note: '', groupIds: [], importedAt: '2026-12-01', size: 10 },
+  { id: 4, name: 'Beta-2.dna', tags: [], note: '', groupIds: [], importedAt: '2026-12-01', size: 10 },
+  { id: 5, name: 'Beta-3.dna', tags: [], note: '', groupIds: [], importedAt: '2026-12-01', size: 10 },
+];
+[1, 2, 3, 4, 5].forEach(id => u5State.selectedIds.add(id));
+u5State.search = 'Alpha';
+const visibleTwo = u5Filtered();
+assert.equal(visibleTwo.length, 2);
+const stats = getBatchSelectionStats(visibleTwo);
+assert.deepEqual({ ...stats }, { totalSelected: 5, visibleSelected: 2, hiddenSelected: 3, visibleCount: 2 });
+visibleTwo.forEach(p => u5State.selectedIds.delete(p.id));
+assert.equal(u5State.selectedIds.size, 3, 'Deselecting visible items must preserve the 3 hidden selected items');
+u5State.selectedIds.clear();
+assert.equal(u5State.selectedIds.size, 0);
+console.log('v0.11 U1 linear/circular/>100 map renderer and U5 batch selection stats: OK');
+

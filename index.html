@@ -7,18 +7,27 @@
   <title>Plasmora · 本机质粒管理</title>
   <link rel="icon" type="image/png" href="app-icon.png" />
   <link rel="stylesheet" href="styles.css" />
-  <link rel="stylesheet" href="compat.css?v=0.10.3" />
-  <link rel="stylesheet" href="themes.css" />
+  <link rel="stylesheet" href="compat.css?v=0.11.0" />
+  <link rel="stylesheet" href="themes.css?v=0.11.0" />
 </head>
 <body>
   <div class="ambient ambient-a"></div><div class="ambient ambient-b"></div><div class="noise"></div>
-  <aside class="sidebar" id="sidebar">
-    <div class="brand"><div class="brand-mark"><img src="app-icon.png" alt="" /></div><div><strong>Plasmora</strong><small>PLASMID LIBRARY</small></div></div>
+  <div class="sidebar-backdrop hidden" id="sidebar-backdrop" aria-hidden="true"></div>
+  <aside class="sidebar" id="sidebar" aria-label="主导航">
+    <div class="brand">
+      <div class="brand-mark"><img src="app-icon.png" alt="" /></div>
+      <div><strong>Plasmora</strong><small>PLASMID LIBRARY</small></div>
+      <button class="icon-button sidebar-close-btn" id="sidebar-close" type="button" aria-label="收起导航">×</button>
+    </div>
     <button class="nav-item active" data-view="library"><span class="nav-icon">◉</span><span>全部质粒</span><span class="nav-count" id="all-count">0</span></button>
     <button class="nav-item" data-view="favorites"><span class="nav-icon">★</span><span>我的收藏</span><span class="nav-count" id="favorite-count">0</span></button>
     <button class="nav-item" data-view="recent"><span class="nav-icon">◷</span><span>最近查看</span><span class="nav-count" id="recent-count">0</span></button>
+    <div class="nav-section"><span>工具</span></div>
+    <button class="nav-item" data-view="dedup"><span class="nav-icon">⊞</span><span>全库查重</span></button>
+    <button class="nav-item" data-view="compare"><span class="nav-icon">⇄</span><span>差异比较</span></button>
+    <button class="nav-item" data-view="seqsearch"><span class="nav-icon">⌖</span><span>序列搜索</span></button>
     <button class="nav-item" data-view="recombination"><span class="nav-icon">⚗</span><span>重组计算</span></button>
-    <div class="nav-section"><span>我的分组</span><button class="icon-button" id="add-group" title="新建分组">＋</button></div>
+    <div class="nav-section"><span>我的分组</span><button class="icon-button" id="add-group" title="新建分组" aria-label="新建分组">＋</button></div>
     <div class="group-list" id="group-list"></div>
     <div class="sidebar-bottom">
       <button class="nav-item" id="backup-tools"><span class="nav-icon">↥</span><span>备份与恢复</span></button>
@@ -30,32 +39,185 @@
   </aside>
   <main class="main-shell">
     <header class="topbar">
-      <div class="breadcrumbs"><span>仓库</span><i>/</i><strong id="crumb-current">全部质粒</strong></div>
-      <div class="top-actions"><span class="local-pill"><span class="status-dot"></span>本机模式</span><button id="sync-repository" class="button button-quiet" title="检查在 SnapGene 等程序中修改的原件">↻ <span>同步仓库</span></button><button id="choose-storage" class="button button-quiet">⚙ <span>存储位置</span></button><button id="import-plasmids" class="button button-gold">＋ <span>导入质粒</span></button></div>
+      <div class="topbar-left">
+        <button id="sidebar-toggle" class="icon-button sidebar-toggle-btn" type="button" aria-label="展开导航菜单" aria-expanded="false">☰</button>
+        <div class="breadcrumbs">
+          <span>仓库</span><i>/</i><strong id="crumb-current">全部质粒</strong>
+          <span class="crumb-stat"><span id="stat-count">0</span> 条</span>
+        </div>
+        <h1 class="sr-only" id="page-title">全部质粒</h1>
+      </div>
+      <div class="top-actions">
+        <div class="repo-menu-wrap">
+          <button id="repo-menu-toggle" class="button button-quiet repo-status-btn" type="button" aria-expanded="false" aria-haspopup="true" title="查看仓库路径、同步状态与存储位置">
+            <span class="status-dot" id="repo-status-dot"></span>
+            <span id="repo-status-label">本机已同步</span>
+            <span class="caret" aria-hidden="true">▾</span>
+          </button>
+          <div class="repo-popover hidden" id="repo-popover" role="region" aria-label="仓库状态与管理">
+            <div class="repo-popover-row">
+              <small>原件存放目录</small>
+              <div id="repo-path" class="repo-path-value">读取中…</div>
+            </div>
+            <div class="repo-popover-row" id="repo-index-summary">
+              <small>序列索引状态</small>
+              <div id="repo-index-text">检查中…</div>
+            </div>
+            <div class="repo-popover-actions">
+              <button id="sync-repository" class="button" type="button" title="检查在 SnapGene 等程序中修改的原件">↻ <span>同步仓库</span></button>
+              <button id="choose-storage" class="button" type="button">⚙ <span>存储位置</span></button>
+              <button id="open-dedup-quick" class="button" type="button">⊞ <span>全库查重</span></button>
+            </div>
+          </div>
+        </div>
+        <button class="button button-gold hidden" id="add-to-group" type="button">＋ 添加到分组</button>
+        <button class="button button-quiet" id="bulk-recombination" type="button" title="批量重组体系计算">⚗ <span>重组</span></button>
+        <button class="button button-quiet" id="bulk-export" type="button" title="批量导出为 ZIP">⇩ <span>导出</span></button>
+        <button id="import-plasmids" class="button button-gold" type="button">＋ <span>导入质粒</span></button>
+      </div>
     </header>
+
     <section id="recombination-view" class="view hidden"><iframe id="recombination-frame" title="批量重组体系计算"></iframe></section>
+
     <section id="library-view" class="view">
-      <div class="page-heading"><div><p class="eyebrow">PLASMID COLLECTION</p><h1 id="page-title">全部质粒</h1><p class="subtitle">导入文件存放于：<span id="repo-path">读取中…</span></p></div><div class="heading-controls"><button class="button" id="bulk-recombination">⚗ 重组计算</button><button class="button" id="bulk-export">⇩ 批量导出</button><button class="button button-gold hidden" id="add-to-group">＋ 从全部质粒添加</button><div class="heading-stat"><span id="stat-count">0</span><small>个质粒</small></div></div></div>
-      <div class="workspace-grid">
-        <section class="list-panel glass-panel">
-          <div class="list-toolbar"><label class="search-box"><span>⌕</span><input id="search" placeholder="搜索文件名、feature 或同义词…" autocomplete="off"/><kbd>Enter</kbd></label><label class="sort-control"><span>排序</span><select id="sort-order" aria-label="质粒列表排序"><option value="name_asc">文件名 A→Z</option><option value="name_desc">文件名 Z→A</option><option value="import_new">最近导入</option><option value="import_old">最早导入</option><option value="size_large">文件最大优先</option><option value="size_small">文件最小优先</option></select></label></div>
-          <div class="search-hint" id="search-hint"><div class="search-options"><label class="search-scope"><input id="search-details" type="checkbox" checked/><span>包含 Feature 与备注</span></label><label class="search-scope"><input id="search-primers" type="checkbox"/><span>搜索引物名称</span></label></div><span id="search-scope-hint">文件名始终参与搜索；同义词集群仍生效</span></div>
-          <div class="plasmid-list" id="plasmid-list"><div class="loading">读取质粒索引…</div></div>
-          <div class="list-footer"><span id="result-count">0 个结果</span><span>外部修改可通过“同步仓库”更新索引</span></div>
+      <div class="workspace-grid" id="library-workspace">
+        <section class="list-panel glass-panel" id="library-list-panel">
+          <div class="list-toolbar">
+            <label class="search-box">
+              <span aria-hidden="true">⌕</span>
+              <input id="search" placeholder="搜索质粒" autocomplete="off" aria-label="搜索质粒"/>
+              <button type="button" class="search-clear hidden" id="search-clear" title="清空搜索" aria-label="清空搜索">×</button>
+              <kbd title="按 Ctrl+F 聚焦搜索">Ctrl+F</kbd>
+            </label>
+            <button type="button" class="button button-quiet toolbar-btn" id="open-seq-search" title="按 DNA、蛋白或引物序列检索全库">⌖ <span>序列搜索</span></button>
+          </div>
+          <div class="search-hint" id="search-hint">
+            <div class="search-options">
+              <label class="search-scope"><input id="search-details" type="checkbox" checked/><span>Feature/备注</span></label>
+              <label class="search-scope"><input id="search-primers" type="checkbox"/><span>引物名</span></label>
+            </div>
+            <div class="toolbar-subcontrols">
+              <label class="sort-control">
+                <span class="sr-only">排序</span>
+                <select id="sort-order" aria-label="质粒列表排序">
+                  <option value="name_asc">文件名 A→Z</option>
+                  <option value="name_desc">文件名 Z→A</option>
+                  <option value="import_new">最近导入</option>
+                  <option value="import_old">最早导入</option>
+                  <option value="size_large">文件最大优先</option>
+                  <option value="size_small">文件最小优先</option>
+                </select>
+              </label>
+              <div class="view-mode-switch" role="group" aria-label="列表显示模式">
+                <button type="button" data-list-mode="table" aria-pressed="true" title="紧凑表格视图">表格</button>
+                <button type="button" data-list-mode="card" aria-pressed="false" title="卡片视图">卡片</button>
+              </div>
+            </div>
+            <span id="search-scope-hint" class="scope-hint-note">文件名始终参与搜索；同义词集群生效</span>
+          </div>
+          <div class="batch-bar hidden" id="batch-bar" role="region" aria-label="批量操作">
+            <div class="batch-bar-status">
+              <strong id="batch-count-label">已选 0 条</strong>
+              <button type="button" class="link-btn hidden" id="batch-inspect-selected">查看全部已选</button>
+            </div>
+            <div class="batch-bar-actions">
+              <button type="button" class="button button-sm" id="batch-select-visible">全选当前结果</button>
+              <button type="button" class="button button-sm" id="batch-deselect-visible">取消当前结果</button>
+              <button type="button" class="button button-sm button-gold" id="batch-compare">⇄ 比较</button>
+              <button type="button" class="button button-sm" id="batch-add-group">加入分组</button>
+              <button type="button" class="button button-sm" id="batch-export">导出</button>
+              <button type="button" class="button button-sm" id="batch-recomb">重组计算</button>
+              <button type="button" class="button button-sm button-quiet" id="batch-clear-all">清空全部选择</button>
+            </div>
+          </div>
+          <div class="table-col-header" id="table-col-header" aria-hidden="true">
+            <span class="col-cb"><input type="checkbox" id="table-master-select" aria-label="全选当前结果"/></span>
+            <span class="col-code">编号</span>
+            <span class="col-name">名称</span>
+            <span class="col-len">长度</span>
+            <span class="col-topo">拓扑</span>
+            <span class="col-date">日期</span>
+            <span class="col-act"></span>
+          </div>
+          <div class="plasmid-list" id="plasmid-list" tabindex="0" aria-label="质粒列表"><div class="loading">读取质粒索引…</div></div>
+          <div class="list-footer">
+            <span id="result-count">0 个结果</span>
+            <span class="list-footer-hint">单击预览 · 勾选批量操作 · 方向键/空格导航</span>
+          </div>
         </section>
-        <section class="detail-panel glass-panel" id="detail-panel"><div class="empty-detail"><div class="empty-orbit"><span>⌁</span></div><h2>选择一个质粒</h2><p>预览环状图谱、feature 坐标与注释</p></div></section>
+        <div class="pane-splitter" id="pane-splitter" role="separator" aria-orientation="vertical" aria-label="调整列表与详情分栏宽度" tabindex="0"></div>
+        <section class="detail-panel glass-panel" id="detail-panel"><div class="empty-detail"><div class="empty-orbit"><span>⌁</span></div><h2>选择一个质粒</h2><p>预览线性或环状图谱、引物、比对与固定快照</p></div></section>
       </div>
     </section>
+
     <section id="history-view" class="view hidden">
-      <div class="page-heading"><div><p class="eyebrow">FILE HISTORY</p><h1 id="history-title">文件副本</h1><p class="subtitle">原件与按日保存的副本 · 点击左侧条目预览</p></div><button class="button" id="history-back">← 返回仓库</button></div>
-      <div class="workspace-grid"><section class="list-panel glass-panel"><div class="history-list-heading"><strong>全部副本</strong><span id="history-count"></span></div><div class="plasmid-list" id="history-list"></div></section><section class="detail-panel glass-panel" id="history-detail-panel"></section></div>
+      <div class="page-heading compact-heading">
+        <div>
+          <h2 id="history-title">文件副本</h2>
+          <p class="subtitle">原件、按日副本与固定快照 · 可多选任意两个版本直接比较差异</p>
+        </div>
+        <div class="heading-controls">
+          <button class="button button-gold hidden" id="history-compare-selected" type="button">⇄ 比较所选两版</button>
+          <button class="button" id="history-compare-cross" type="button">⇄ 跨条目比较</button>
+          <button class="button" id="history-back" type="button">← 返回仓库</button>
+        </div>
+      </div>
+      <div class="workspace-grid">
+        <section class="list-panel glass-panel">
+          <div class="history-list-heading"><strong>全部副本</strong><span id="history-count"></span></div>
+          <div class="plasmid-list" id="history-list"></div>
+        </section>
+        <section class="detail-panel glass-panel" id="history-detail-panel"></section>
+      </div>
     </section>
+
+    <section id="dedup-view" class="view hidden">
+      <div class="page-heading compact-heading">
+        <div>
+          <h2>全库序列查重与索引</h2>
+          <p class="subtitle">只读分析，不自动合并、覆盖或删除原件；支持环状起点、反向互补、注释差异、同名异序列与局部相似。</p>
+        </div>
+        <div class="heading-controls">
+          <button class="button" id="dedup-reindex-pending" type="button">↻ 补全未索引</button>
+          <button class="button" id="dedup-reindex-all" type="button">重建全部索引</button>
+          <button class="button hidden" id="dedup-reindex-cancel" type="button">取消索引</button>
+          <button class="button button-gold" id="dedup-refresh" type="button">刷新查重报告</button>
+        </div>
+      </div>
+      <div id="dedup-content" class="tool-scroll-area"><div class="loading">准备加载全库查重报告…</div></div>
+    </section>
+
+    <section id="compare-view" class="view hidden">
+      <div class="page-heading compact-heading">
+        <div>
+          <h2>序列与版本差异比较</h2>
+          <p class="subtitle">支持跨条目或历史副本对比；环状序列先校正起点与方向再定位真实碱基、Feature、引物与氨基酸变化。</p>
+        </div>
+        <div class="heading-controls">
+          <button class="button" id="compare-swap" type="button">⇅ 交换参考/待比较</button>
+          <button class="button button-gold" id="compare-export-csv" type="button" disabled>⇩ 导出差异表 CSV</button>
+        </div>
+      </div>
+      <div id="compare-content" class="tool-scroll-area"></div>
+    </section>
+
+    <section id="seqsearch-view" class="view hidden">
+      <div class="page-heading compact-heading">
+        <div>
+          <h2>全库 DNA、蛋白与引物序列搜索</h2>
+          <p class="subtitle">DNA 覆盖正反链与环状跨起点；蛋白区分已注释编码区与六框翻译；引物分别检索保存引物与模板结合位点。</p>
+        </div>
+      </div>
+      <div id="seqsearch-content" class="tool-scroll-area"></div>
+    </section>
+
     <section id="aliases-view" class="view hidden">
-      <div class="page-heading"><div><p class="eyebrow">SEARCH VOCABULARY</p><h1>同义词集群</h1><p class="subtitle">同一集群内的所有词互为同义词，搜索任意一个即可匹配其他词。</p></div></div>
+      <div class="page-heading compact-heading"><div><h2>同义词集群</h2><p class="subtitle">同一集群内的所有词互为同义词，搜索任意一个即可匹配其他词。</p></div></div>
       <div class="vocabulary-card glass-panel"><form id="cluster-form" class="cluster-form"><label>集群中的词（用逗号或换行分隔，至少两个）<textarea name="terms" rows="3" placeholder="例如 ITPR1，IP3R1，IP3 receptor type 1" required></textarea></label><button class="button button-gold" type="submit">创建集群</button></form><p class="cluster-hint">输入已有集群中的词会将相关集群合并。</p><div id="cluster-list"></div></div>
     </section>
+
     <section id="settings-view" class="view hidden">
-      <div class="page-heading"><div><p class="eyebrow">PREFERENCES</p><h1>设置</h1><p class="subtitle">按自己的习惯调整 Plasmora。</p></div></div>
+      <div class="page-heading compact-heading"><div><h2>设置</h2><p class="subtitle">按自己的习惯调整 Plasmora。</p></div></div>
       <div class="settings-section glass-panel"><div class="settings-section-head"><div><h2>文件版本</h2><p>保留导入原件和往日副本，每天使用一份工作副本。</p></div></div><label class="daily-versions-option"><input type="checkbox" id="daily-versions"/><span><strong>按日更改生成副本</strong><small>每天首次在 SnapGene 中打开时建立当天副本，同一天反复保存更新该副本。跨天继续保存也会归入当天副本。关闭后继续修改最新副本，已保存历史仍保留。</small></span></label><p class="subtitle" id="daily-versions-status">启用时先保护现有原件；备份和目录迁移会包含历史副本。</p></div>
       <div class="settings-section glass-panel"><div class="settings-section-head"><div><h2>关闭窗口时</h2><p>选择点击窗口右上角关闭按钮后的行为。</p></div></div><div class="settings-options" id="close-behavior-options"><label><input type="radio" name="close-behavior" value="ask"/><span><strong>每次询问</strong><small>关闭时选择最小化到托盘或直接退出</small></span></label><label><input type="radio" name="close-behavior" value="tray"/><span><strong>最小化到托盘</strong><small>继续在系统托盘运行，双击图标可重新打开</small></span></label><label><input type="radio" name="close-behavior" value="quit"/><span><strong>直接关闭</strong><small>退出 Plasmora</small></span></label></div></div>
       <div class="settings-section glass-panel"><div class="settings-section-head"><div><h2>装扮选择</h2><p>选择界面配色，设置会保存在这台电脑上。</p></div></div><div class="theme-grid" id="theme-grid"></div></div>
@@ -64,16 +226,18 @@
     <footer>Plasmora · 离线单人版 <span>数据库和导入文件保存在本机</span></footer>
   </main>
   <div class="drop-overlay hidden" id="drop-overlay" aria-hidden="true"><div class="drop-overlay-card"><strong id="drop-overlay-title">释放以导入质粒</strong><span>支持一个或多个 SnapGene .dna 文件</span></div></div>
-  <div class="toast" id="toast"></div>
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
   <div class="context-menu hidden" id="context-menu" role="menu" aria-label="快捷操作"></div>
   <div class="modal-backdrop hidden" id="modal"><div class="modal glass-panel"><button class="icon-button close-modal" id="close-modal">×</button><p class="eyebrow">NEW COLLECTION</p><h2>新建分组</h2><p class="subtitle">同一个质粒可以加入多个分组。</p><form id="group-form"><input name="name" placeholder="分组名称" maxlength="40" required /><button class="button button-gold" type="submit">创建分组</button></form></div></div>
   <div class="modal-backdrop hidden" id="action-modal"><div class="modal action-dialog glass-panel" role="dialog" aria-modal="true" aria-labelledby="action-title"><button class="icon-button close-modal" id="close-action" aria-label="关闭">×</button><p class="eyebrow" id="action-eyebrow">操作</p><h2 id="action-title"></h2><p class="subtitle" id="action-subtitle"></p><div id="action-content"></div></div></div>
   <div class="modal-backdrop hidden" id="import-conflict-modal"><div class="modal action-dialog glass-panel" role="dialog" aria-modal="true" aria-labelledby="import-conflict-title"><button class="icon-button close-modal" id="close-import-conflict" aria-label="停止导入">×</button><p class="eyebrow">NAME CONFLICT</p><h2 id="import-conflict-title">发现同名质粒</h2><p class="subtitle" id="import-conflict-progress"></p><div id="import-conflict-content"></div></div></div>
   <div class="modal-backdrop hidden" id="close-choice-modal"><div class="modal action-dialog glass-panel" role="dialog" aria-modal="true" aria-labelledby="close-choice-title"><p class="eyebrow">CLOSE PLASMORA</p><h2 id="close-choice-title">关闭窗口</h2><p class="subtitle">希望 Plasmora 接下来怎么运行？</p><label class="close-remember"><input type="checkbox" id="remember-close-choice"/><span>记住我的选择，不再提示</span></label><div class="dialog-buttons"><button class="button" id="cancel-close-choice" type="button">取消</button><button class="button" id="close-to-tray" type="button">最小化到托盘</button><button class="button button-gold" id="close-quit" type="button">直接关闭</button></div></div></div>
   <div class="modal-backdrop hidden" id="operation-progress"><div class="modal action-dialog glass-panel" role="status" aria-live="polite"><p class="eyebrow">WORK IN PROGRESS</p><h2 id="operation-title">正在处理</h2><p class="subtitle" id="operation-message">正在准备…</p><progress id="operation-bar" max="1" value="0"></progress><p class="operation-count" id="operation-count"></p><div class="dialog-buttons"><button class="button" id="cancel-operation" type="button">完成当前文件后取消</button></div></div></div>
-  <script src="app.js?v=0.10.3"></script>
-  <script src="history.js"></script>
-  <script src="enhancements.js?v=0.10.3"></script>
-  <script src="recombination.js?v=0.10.3"></script>
+  <script src="map_renderer.js?v=0.11.0"></script>
+  <script src="app.js?v=0.11.0"></script>
+  <script src="history.js?v=0.11.0"></script>
+  <script src="sequence_tools.js?v=0.11.0"></script>
+  <script src="enhancements.js?v=0.11.0"></script>
+  <script src="recombination.js?v=0.11.0"></script>
 </body>
 </html>
